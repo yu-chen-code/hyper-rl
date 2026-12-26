@@ -34,21 +34,16 @@ class CodexGenerationEngine(HTTPGenerationEngine):
         return self.client.closed
 
     def __init__(self, client: Any, version: int) -> None:
+        """Bind Codex to the managed inference endpoint."""
         super().__init__(client, version)
         self.inference_base_url, self.inference_model_name = client.base_url, client.model_name
 
-    @staticmethod
-    def synchronize_error(error: Exception | None, operation: str) -> None:
-        """Keep invalid task contracts distinct from retryable execution failures."""
-        if isinstance(error, (ValueError, TypeError)):
-            raise error
-        HTTPGenerationEngine.synchronize_error(error, operation)
-
 
 class CandidateCollector:
-    """Adapt internal single-turn or existing Codex multi-call executors."""
+    """Collect internal episodes or external Codex calls for one candidate."""
 
     def __init__(self, config: Mapping[str, Any], client: Any) -> None:
+        """Share the client and isolate per-candidate state across producer threads."""
         self.config, self.client = config, client
         self.task_local = threading.local()
         self.runtime = None
@@ -83,11 +78,16 @@ class CandidateCollector:
                 **row.metadata, "source_prompt_id": prompt.metadata["source_prompt_id"],
             }) for row in rows)
         engine = HTTPGenerationEngine(self.client, task.policy_version)
+        episode_limit = agent.get("max_episode_tokens")
+        model_limit = rollout["vllm"].get("max_model_len")
+        if agent.get("max_turns", 1) > 1 and model_limit is not None:
+            episode_limit = min(episode_limit, model_limit) if episode_limit is not None else model_limit
         manager = RolloutManager(
-            engine=engine, tokenizer=tokenizer, environment_name=agent["environment"], max_turns=1,
+            engine=engine, tokenizer=tokenizer, environment_name=agent["environment"],
+            max_turns=agent.get("max_turns", 1),
             max_observation_tokens=agent.get("max_observation_tokens", 0),
-            max_episode_tokens=agent.get("max_episode_tokens"), environment_settings=dict(agent),
-            interaction_mode="single_turn", **common,
+            max_episode_tokens=episode_limit, environment_settings=dict(agent),
+            interaction_mode=agent.get("interaction_mode"), sample_index_offset=candidate, **common,
         )
         result = manager.generate([prompt], policy_version=task.policy_version)
         if len(result.trajectories) != 1 or not engine.segments:

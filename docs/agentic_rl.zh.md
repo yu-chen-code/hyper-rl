@@ -76,6 +76,15 @@ dummy 输出会被丢弃，不进入训练。
 7. request-owner 将 trajectory 序列化，并通过 `synchronize_agent_payload()` 同步给同 TP 组的 sibling ranks。
 8. manager 再次读取策略身份；episode 执行期间发生版本变化会直接报错。
 
+DeepSeek 网关的 `agentic.deepseek.max_request_bytes` 和 `max_response_bytes` 默认分别限制为 8 MiB 和 32 MiB。
+`request_timeout` 为请求各阶段设置时限。关闭时先停止接收请求，在 `shutdown_timeout_seconds`（默认 5 秒）内等待在途请求完成。
+超时后中断阻塞的 I/O，再等待最多 0.5 秒清理，排空失败会向调用方报错。
+
+同步、分离异步和共卡异步训练均可设置 `logging.trajectory_audit_dir`，将候选轨迹写入指定目录的 JSONL 文件。
+每个 DP rank 的 TP/CP 主进程记录轮次区间、行为版本、奖励及标识、token 和掩码的摘要，跳过填充行。
+`rollout_candidate` 事件早于目标计算和可能的整组拒绝，应单独统计实际提交的更新。
+此选项默认关闭。其他既有诊断日志仍可能包含提示和回复原文。
+
 `agentic.codex.max_concurrent_episodes_per_rank` / `agentic.deepseek.max_concurrent_episodes_per_rank`
 默认8，限制每个request-owner rank的活跃program；TP1/DP8时合计最多64个，不改变训练题数或每题候选数。
 程序按提交顺序回填结果，保持题组、调用身份与损失语义。一个program失败时立即记录原始异常，

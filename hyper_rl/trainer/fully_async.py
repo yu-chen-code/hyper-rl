@@ -28,7 +28,8 @@ from hyper_rl.utils.async_audit import (
     EventTrace, record_async_state, record_async_rollout, record_async_checkpoint, install_async_audit,
     begin_async_update, finish_async_update, record_async_selection, record_publication_timing,
 )
-from hyper_rl.async_runtime.protocol import AsyncCheckpoint, ExperienceBuffer, decode_group, validate_async_config
+from hyper_rl.async_runtime.correction import correct_async_experience
+from hyper_rl.async_runtime.protocol import AsyncCheckpoint, ExperienceBuffer, decode_rank_groups, validate_async_config
 from hyper_rl.async_runtime.producer import AsyncRuntime
 from hyper_rl.data.experience import build_experience_batch
 from hyper_rl.trainer.build import build_resources
@@ -37,6 +38,7 @@ from hyper_rl.data.experience import pad_agent_call_batch_for_dp
 from hyper_rl.utils.monitoring.async_metrics import report_async_update
 from hyper_rl.weight_sync.sync import coordinator_call
 from hyper_rl.utils.process_cleanup import temporary_environment
+from hyper_rl.utils.trajectory_audit import record_trajectory_audit
 
 
 logger = logging.getLogger(__name__)
@@ -50,6 +52,8 @@ class FullyAsyncTrainer:
         self.settings = validate_async_config(config)
         self.config = dict(config)
         self.config["async_training"] = asdict(self.settings)
+        if self.settings.off_policy.mode == "off":
+            self.config["async_training"].pop("off_policy")
         role_config = {key: value for key, value in self.config.items() if key != "async_training"}
         resources = build_resources(role_config)
         self.state = resources.state
@@ -72,7 +76,7 @@ class FullyAsyncTrainer:
         self.rank = dist.get_rank()
         self.trace = EventTrace(self.settings.audit_dir, "trainer", self.rank)
         self.loss_audit = install_async_audit(self, self.trace, self.settings.audit_dir is not None)
-        self.buffer = ExperienceBuffer(self.settings, config["rollout"]["num_return_sequences"])
+        self.buffer = ExperienceBuffer(self.settings.sampling_config(), config["rollout"]["num_return_sequences"])
         self.sampler: Optional[AsyncRuntime] = None
         self.source_update = self.last_publication = self.optimizer_steps = 0
         self.version = 1
@@ -96,15 +100,14 @@ class FullyAsyncTrainer:
                 raise TimeoutError("No complete global batch available")
             time.sleep(0.01)
         self.sampler.fill(self.version, self.source_update)
-        groups = self.buffer.select(required)
+        groups = self.buffer.select(required, mini_batch_size=self.config["train"]["response_mini_batch_size"])
         record_async_selection(self.trace, groups, self.state.global_step + 1)
-        return "train", tuple(self.buffer.ready[identity] for identity in self.buffer.selected)
+        return "train", tuple(self.buffer.ready[group.task.identity] for group in groups)
 
     def _build_batch(self, payloads: tuple[bytes, ...]) -> Any:
         """Decode this data-parallel rank's complete groups onto its training device."""
-        start = self.parallel_dims.dp_rank * self.settings.groups_per_dp_rank
-        chosen = payloads[start:start + self.settings.groups_per_dp_rank]
-        groups = [decode_group(data, self.buffer.candidates, self.settings.max_group_bytes) for data in chosen]
+        groups = decode_rank_groups(payloads, self.settings, self.buffer.candidates,
+                                    self.parallel_dims.dp_rank, self.parallel_dims.dp_size)
         settings = self.rollout_manager.agent_runner.settings
         batch = build_experience_batch(
             tuple(row for group in groups for row in group.trajectories),
@@ -115,16 +118,33 @@ class FullyAsyncTrainer:
                    for item in fields(batch) if isinstance(getattr(batch, item.name), torch.Tensor)}
         return replace(batch, **tensors)
 
-    def _update(self, payloads: tuple[bytes, ...]) -> None:
-        """Apply one Actor update before committing consumed sampling credits."""
+    def _reject_groups(self, identities: tuple[str, ...], diagnostics: dict[str, float]) -> None:
+        """Reject and report on the coordinator before any rank requests another lease."""
+        self.buffer.reject(identities)
+        self.trace.emit("off_policy_groups_rejected", identities=sorted(map(int, identities)))
+        self.tracker.log(diagnostics, step=self.state.global_step)
+
+    def _update(self, payloads: tuple[bytes, ...], refill_rounds: int = 0) -> bool:
+        """Return false only for rejected leases. Commit credits after successful optimization."""
         started = time.monotonic()
         step = self.state.global_step + 1
         self.trace.emit("prepare_start", update=step)
         rollout = self.run_synchronized("async batch validation", lambda: self._build_batch(payloads))
+        record_trajectory_audit(self.config, rollout, self.parallel_dims, self.run_synchronized,
+                                mode="async_training", step=step)
         rollout = pad_agent_call_batch_for_dp(rollout, self._dp_group_info)
         experience = self.targets.prepare(rollout, False, {})[0]
+        experience, diagnostics, rejected = correct_async_experience(self, experience)
+        if diagnostics:
+            diagnostics["off_policy/refill_rounds"] = refill_rounds
+        if rejected:
+            coordinator_call("reject async groups", partial(self._reject_groups, rejected, diagnostics))
+            return False
         begin_async_update(self, step, experience)
-        update = self.actor.update(experience)
+        if self.settings.off_policy.mode == "off":
+            update = self.actor.update(experience)
+        else:
+            update = self.run_synchronized("corrected async Actor update", lambda: self.actor.update(experience))
         finish_async_update(self)
         self.trace.emit("update_end", update=step, optimizer_steps=update.optimizer_steps,
                         gradient_norm=update.gradient_norm)
@@ -137,7 +157,22 @@ class FullyAsyncTrainer:
         coordinator_call("commit async batch", self.buffer.commit)
         # Keep transport progress and grant new work before the next optimizer update.
         coordinator_call("async transport progress", partial(methodcaller("pump"), self.sampler))
-        report_async_update(self, rollout, update, payloads, started)
+        report_async_update(self, rollout, update, payloads, started, diagnostics)
+        return True
+
+    def _train_one_update(self) -> None:
+        """Keep the producer running while refilling rejections within the same learner step."""
+        refill_rounds = 0
+        while True:
+            kind, payload = coordinator_call("select async command", self._root_command)
+            if kind == "publish":
+                self._publish()
+                continue
+            if self._update(payload, refill_rounds):
+                return
+            if refill_rounds >= self.settings.off_policy.max_refill_rounds:
+                raise RuntimeError("Off-policy group rejection exhausted max_refill_rounds")
+            refill_rounds += 1
 
     def _commit_policy(self) -> None:
         """Commit one Actor snapshot before exposing its version to sampling."""
@@ -208,17 +243,14 @@ class FullyAsyncTrainer:
 
             def start_sampler() -> None:
                 """Start the CPU producer after committing inference weights."""
+                producer_config = {**self.config, "async_training": asdict(self.buffer.settings)}
                 self.sampler = AsyncRuntime(
-                    self.config, self.buffer, None if restored is None else restored["source"],
+                    producer_config, self.buffer, None if restored is None else restored["source"],
                 )
                 self.sampler.resume(self.version)
             coordinator_call("start async sampler", start_sampler)
             while self.state.global_step < self.state.max_steps:
-                kind, payload = coordinator_call("select async command", self._root_command)
-                if kind == "publish":
-                    self._publish()
-                    continue
-                self._update(payload)
+                self._train_one_update()
                 due = self.checkpoints.will_save(self.state.global_step)
                 periodic = self.state.global_step - self.last_publication >= self.settings.publish_every_updates
                 if due or periodic or self.state.global_step == self.state.max_steps:
@@ -233,19 +265,22 @@ class FullyAsyncTrainer:
             coordinator_call("final drain", partial(methodcaller("drain"), self.sampler))
             completed = True
         finally:
-            failed = sys.exc_info()[0] is not None
-            cleanup_errors = []
-            resources = [
-                ("roles", self.lifecycle.close),
-                ("trace", lambda: self.trace.emit("run_end", completed=completed, update=self.state.global_step)),
-            ]
-            if self.rank == 0 and self.sampler is not None:
-                resources.insert(0, ("sampler", lambda: self.sampler.close(graceful=completed)))
-            for name, close in resources:
-                try:
-                    close()
-                except Exception as error:  # pylint: disable=broad-exception-caught
-                    logger.warning("Async %s cleanup failed", name, exc_info=True)
-                    cleanup_errors.append(error)
-            if cleanup_errors and not failed:
-                raise cleanup_errors[0]
+            self._close(completed, sys.exc_info()[0] is not None)
+
+    def _close(self, completed: bool, failed: bool) -> None:
+        """Attempt all cleanup operations while preserving a failed update's original exception."""
+        cleanup_errors = []
+        resources = [
+            ("roles", self.lifecycle.close),
+            ("trace", lambda: self.trace.emit("run_end", completed=completed, update=self.state.global_step)),
+        ]
+        if self.rank == 0 and self.sampler is not None:
+            resources.insert(0, ("sampler", lambda: self.sampler.close(graceful=completed)))
+        for name, close in resources:
+            try:
+                close()
+            except Exception as error:  # pylint: disable=broad-exception-caught
+                logger.warning("Async %s cleanup failed", name, exc_info=True)
+                cleanup_errors.append(error)
+        if cleanup_errors and not failed:
+            raise cleanup_errors[0]

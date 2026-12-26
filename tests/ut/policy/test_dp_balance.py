@@ -20,7 +20,9 @@ from unittest.mock import Mock, patch
 import torch
 from torch.nn import functional
 
-from hyper_rl.workers.input.dp_balance import balanced_row_indices, balance_experience, _cpu_metadata
+from hyper_rl.workers.input.dp_balance import (
+    balanced_row_indices, balance_experience, _cpu_metadata, _exchange_metadata,
+)
 from tests.ut.policy.test_dynamic_batch import make_actor, make_experience
 
 
@@ -43,8 +45,9 @@ class TestActorBalance(TestCase):
         """Mock transport supplies remote rows with a different padding width."""
         experiences = [make_experience([8, 7, 6, 5]), make_experience([3, 4, 3, 4])]
         experiences = [replace(exp, returns=exp.advantages + 1, values=exp.advantages - 1,
-                               bootstrap_values=exp.rewards + 2, rollout_log_probs=exp.old_log_probs,
-                               teacher_log_probs=exp.old_log_probs, teacher_keys=tuple(f"{rank}/{i}" for i in range(4)),
+                               bootstrap_values=exp.rewards + 2, rollout_log_probs=exp.old_log_probs - 0.05,
+                               teacher_log_probs=exp.old_log_probs - 0.2 - rank,
+                               teacher_keys=tuple(f"{rank}/{i}" for i in range(4)),
                                responses=tuple(f"{rank}/{i}" for i in range(4)))
                        for rank, exp in enumerate(experiences)]
         lengths = [[8, 7, 6, 5], [3, 4, 3, 4]]
@@ -60,7 +63,7 @@ class TestActorBalance(TestCase):
                     output[:] = [local, local]
                     return
                 self.assertEqual(group, "dp")
-                output[:] = [(lengths[i], exp.sequences.shape[1], local[2], None)
+                output[:] = [(lengths[i], exp.sequences.shape[1], *local[2:])
                              for i, exp in enumerate(experiences)]
 
             def _exchange(output, outgoing, *, field_names=field_names, rank=rank, received=received, **kwargs):
@@ -121,6 +124,22 @@ class TestActorBalance(TestCase):
         self.assertFalse(copied.values.requires_grad)
         copied.values.zero_()
         torch.testing.assert_close(original.values, torch.arange(10, 15, dtype=torch.float32))
+
+    def test_remote_metadata_failure_precedes_all_to_all(self) -> None:
+        """One failed teacher payload must stop peers before they enter metadata transport."""
+        raw = make_experience([4, 3])
+        batch = replace(raw, teacher_keys=("a", "b"), teacher_log_probs=raw.old_log_probs - 0.2)
+
+        def report_error(output: list, local: object) -> None:
+            self.assertIsNone(local)
+            output[:] = [local, "teacher payload failed"]
+
+        with patch("hyper_rl.weight_sync.sync.dist.get_world_size", return_value=2), patch(
+            "hyper_rl.weight_sync.sync.dist.all_gather_object", side_effect=report_error,
+        ), patch("hyper_rl.workers.input.dp_balance.dist.all_to_all_single") as exchange:
+            with self.assertRaisesRegex(RuntimeError, "teacher payload failed"):
+                _exchange_metadata(batch, [[0], [1]], "dp")
+            exchange.assert_not_called()
 
     def test_balance_precedes_anchors_and_update_never_redistributes(self):
         """The explicit pre-anchor entry accepts targets without old/reference scores."""

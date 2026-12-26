@@ -25,7 +25,8 @@ from typing import Any, Mapping, Optional
 
 from hyper_rl.agentic.envs.environment import load_agentic_module
 from hyper_rl.utils.async_audit import EventTrace
-from hyper_rl.async_runtime.protocol import AsyncTrainingConfig, SampleGroup, SamplingTask, ExperienceBuffer
+from hyper_rl.async_runtime.protocol import SampleGroup, SamplingTask, ExperienceBuffer
+from hyper_rl.config.schema import AsyncSamplingConfig
 from hyper_rl.workers.engine.model import load_tokenizer
 from hyper_rl.data.prompts import StatefulPromptSource
 from hyper_rl.rollout.client import AsyncGenerationClient
@@ -38,7 +39,7 @@ class FullyAsyncRollouter:
     def __init__(self, config: Mapping[str, Any], connection: Any, results: Any, source: Optional[dict]) -> None:
         """Build the prompt source, collector and versioned sampling client."""
         self.config = config
-        self.settings = AsyncTrainingConfig.from_mapping(config["async_training"])
+        self.settings = AsyncSamplingConfig.from_mapping(config["async_training"])
         self.trace = EventTrace(self.settings.audit_dir, "rollouter")
         self.connection, self.results = connection, results
         self.candidates = config["rollout"]["num_return_sequences"]
@@ -74,7 +75,8 @@ class FullyAsyncRollouter:
                                     episode_id=f"{task.identity}:{candidate}", failed=True, calls=0)
                     raise
         self.trace.emit("episode_end", identity=task.identity, candidate=candidate,
-                        episode_id=f"{task.identity}:{candidate}", calls=len(rows),
+                        episode_id=f"{task.identity}:{candidate}",
+                        calls=sum(row.metadata.get("num_actions", 1) for row in rows),
                         policy_versions=[row.policy_version for row in rows])
         return rows
 

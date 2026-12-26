@@ -14,7 +14,7 @@
 # ============================================================================
 """All-rank async reporting; scheduling and learning state remain owned by the trainer."""
 import time
-from typing import Any
+from typing import Any, Optional
 
 from hyper_rl.async_runtime.protocol import behavior_segments, decode_group
 from hyper_rl.utils.monitoring.metrics import build_training_metrics, enforce_learning_gate, summarize_rollout
@@ -22,7 +22,7 @@ from hyper_rl.weight_sync.sync import coordinator_call
 
 
 def report_async_update(trainer: Any, rollout: Any, update: Any, payloads: tuple[bytes, ...],
-                        started: float) -> None:
+                        started: float, diagnostics: Optional[dict[str, float]] = None) -> None:
     """Preserve metric names, learning gates and collective order; call on every training rank."""
     step = trainer.state.global_step
     metrics, samples = summarize_rollout(
@@ -32,12 +32,14 @@ def report_async_update(trainer: Any, rollout: Any, update: Any, payloads: tuple
     metrics = build_training_metrics(
         step=trainer.state.global_step, actor_update=update, rollout_metrics=metrics,
         policy=trainer.rollout_engine,
-        diagnostic_metrics={"async/update_seconds": time.monotonic() - started,
+        diagnostic_metrics={**(diagnostics or {}),
+                            "async/update_seconds": time.monotonic() - started,
                             "async/policy_lag_updates": trainer.state.global_step - trainer.source_update,
                             "async/optimizer_steps": trainer.optimizer_steps},
     )
     finished = time.monotonic()
     counts = coordinator_call("async buffer metrics", lambda: {
+        **trainer.buffer.balance_metrics,
         "async/rollout_update_overlap_seconds": trainer.buffer.overlap_seconds(started, finished),
         "async/ready_groups": len(trainer.buffer.ready),
         "async/inflight_groups": len(trainer.buffer.reserved),

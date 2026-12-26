@@ -108,6 +108,11 @@ def _automatic_context_tokens(
         + max_turns * int(rollout["max_new_tokens"])
         + (max_turns - 1) * max_observation_tokens
     )
+    if agentic.get("runner", "internal") == "internal" and agentic.get("max_episode_tokens") is not None:
+        # The internal runner clamps every generation to the remaining episode
+        # budget. External harnesses own their context and cannot use this bound.
+        limit = _positive_integer(agentic, "max_episode_tokens", "agentic")
+        context_tokens = min(context_tokens, limit)
     max_model_len = int(vllm["max_model_len"])
     if context_tokens > max_model_len:
         raise ValueError(

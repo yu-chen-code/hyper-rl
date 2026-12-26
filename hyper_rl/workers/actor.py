@@ -20,6 +20,8 @@ from typing import Any, Optional
 import torch
 import torch.distributed as dist
 from torch.nn import functional
+from hyper_parallel import HSDPModule
+from hyper_parallel.core.fully_shard.utils import CPUOffloadPolicy
 
 from hyper_rl.workers.engine.optimizer import optimizer_step
 from hyper_rl.algorithm.loss import RLAlgorithm
@@ -28,7 +30,9 @@ from hyper_rl.distillation.monitoring import DistillationMetricAccumulator
 from hyper_rl.distillation.config import DistillationConfig
 from hyper_rl.data.contracts import ExperienceBatch
 from hyper_rl.workers.input.dp_balance import balance_experience
-from hyper_rl.workers.input.batching import equalize_batch_count, plan_token_batches, select_experience_rows
+from hyper_rl.workers.input.batching import (
+    equalize_batch_count, plan_token_batches, select_experience_rows, supports_dynamic_objective,
+)
 from hyper_rl.workers.adapters.context_parallel import compute_cp_token_log_probs, slice_cp_targets, gather_cp_log_probs
 from hyper_rl.workers.adapters.router_replay import RouterReplay
 from hyper_rl.weight_sync.sync import synchronized_call
@@ -37,9 +41,6 @@ from hyper_rl.utils.monitoring.metrics import (
     ActorMicroBatchMetrics,
     ActorUpdateMetrics,
 )
-from hyper_parallel import HSDPModule
-from hyper_parallel.core.fully_shard.utils import CPUOffloadPolicy
-
 # Role execution uses explicit compute/update APIs; forward remains the Module default.
 class Actor(torch.nn.Module):  # pylint: disable=abstract-method
     """Own one policy model and, when trainable, its optimization runtime."""
@@ -131,8 +132,11 @@ class Actor(torch.nn.Module):  # pylint: disable=abstract-method
             return
         if isinstance(budget, bool) or not isinstance(budget, int) or budget <= 0:
             raise ValueError(f"{name} must be a positive integer or null")
-        if algorithm.name != "grpo" or distillation is not None or router_replay is not None:
-            raise ValueError(f"Dynamic {phase} batches require GRPO without distillation or router replay")
+        if router_replay is not None or not supports_dynamic_objective(algorithm.name, distillation):
+            raise ValueError(
+                f"Dynamic {phase} batches require GRPO or GSPO without router replay, "
+                "optionally combined with or replaced by OPD/MOPD"
+            )
 
     def sequence_log_probs(
         self,
@@ -506,7 +510,7 @@ class Actor(torch.nn.Module):  # pylint: disable=abstract-method
     def balance_rollout(self, experience: ExperienceBatch) -> ExperienceBatch:
         """Redistribute prepared targets before old/reference probability computation.
 
-        The trainer computes group advantages before this call. Actor.update never
+        The trainer computes fixed targets before this call. Actor.update never
         redistributes rows, so its forward uses the same rank inputs as the anchors.
         """
         if not self._balance_dp_tokens or self._dp_size == 1:
@@ -517,7 +521,8 @@ class Actor(torch.nn.Module):  # pylint: disable=abstract-method
     def _balance_lengths(self, experience: ExperienceBatch) -> list[int]:
         """Check canonical inputs and hard limits without requiring probability anchors."""
         if experience.advantages is None:
-            raise ValueError("DP balancing requires group advantages prepared before redistribution")
+            raise ValueError("DP balancing requires advantages prepared before redistribution")
+        self._validate_distillation_fields(experience)
         lengths = self._canonical_lengths(experience)
         for start in range(0, len(lengths), self._response_mini_batch_size):
             plan_token_batches(lengths[start:start + self._response_mini_batch_size], self._max_tokens_per_micro_batch)
@@ -556,8 +561,14 @@ class Actor(torch.nn.Module):  # pylint: disable=abstract-method
 
     def _canonical_lengths(self, experience: ExperienceBatch) -> list[int]:
         """Validate complete sequence metadata before trimming or entering model collectives."""
+        if self.algorithm.name == "gspo" or (self.distillation is not None and self.distillation.enabled):
+            if (experience.mixed_policy_versions or experience.rollout_is_weights is not None
+                    or "off_policy_anchor_version" in experience.metadata):
+                raise ValueError("Dynamic GSPO and OPD/MOPD require synchronous on-policy samples")
         if len(experience.trajectories) != experience.sequences.shape[0]:
             raise ValueError("Dynamic token batching requires canonical trajectories for every row")
+        if experience.responses and len(experience.responses) != len(experience.trajectories):
+            raise ValueError("Dynamic token batching requires one response per trajectory")
         lengths = [row.token_ids.numel() for row in experience.trajectories]
         if any(length > experience.sequences.shape[1] for length in lengths):
             raise ValueError("Dynamic token trajectory length exceeds the padded sequence width")
@@ -582,10 +593,16 @@ class Actor(torch.nn.Module):  # pylint: disable=abstract-method
 
     def _validate_distillation_fields(self, experience: ExperienceBatch) -> None:
         """Require teacher supervision and the original sampling anchor."""
-        if self.distillation is not None and self.distillation.enabled and experience.teacher_log_probs is None:
+        if self.distillation is None or not self.distillation.enabled:
+            return
+        if experience.teacher_log_probs is None:
             raise ValueError('Enabled distillation requires teacher_log_probs before Actor.update')
-        if self.distillation is not None and self.distillation.enabled and experience.rollout_log_probs is None:
+        if experience.rollout_log_probs is None:
             raise ValueError("Enabled distillation requires original rollout_log_probs before Actor.update")
+        if self.distillation.teachers:
+            keys = {key for key, _ in self.distillation.teachers}
+            if any(key and key not in keys for key in experience.teacher_keys):
+                raise ValueError("Actor experience contains an unknown teacher route")
 
     def _validate_experience(self, experience: ExperienceBatch, *, check_mini_batch_size: bool = True) -> int:
         """Validate token-aligned fields required by policy optimization."""
@@ -655,7 +672,7 @@ class Actor(torch.nn.Module):  # pylint: disable=abstract-method
             if experience.rollout_is_weights is not None:
                 fields.append(experience.rollout_is_weights)
             if self.distillation is not None and self.distillation.enabled:
-                fields.append(experience.teacher_log_probs)
+                fields.extend((experience.teacher_log_probs, experience.rollout_log_probs))
             if self.algorithm.requirements.data.reference_log_probs:
                 fields.append(experience.reference_log_probs)
             finite = torch.stack([

@@ -17,7 +17,7 @@ import math
 import threading
 import time
 import uuid
-from typing import Any, Mapping
+from typing import Any, Mapping, Optional
 
 from hyper_rl.rollout.vllm import VLLMGenerationEngine, VLLMHTTPClient
 
@@ -26,6 +26,7 @@ class AsyncGenerationClient(VLLMHTTPClient):
     """Block local continuations while the inference service owns the publication barrier."""
 
     def __init__(self, base_url: str, model_name: str, request_timeout: float, operation_timeout: float) -> None:
+        """Start with admission open for the current inference service."""
         super().__init__(None, base_url, model_name, request_timeout)
         self.operation_timeout = operation_timeout
         self.model_name = model_name
@@ -75,8 +76,10 @@ class HTTPGenerationEngine:
 
     name = "vllm"
     is_request_owner = True
+    independent_sampling = True
 
     def __init__(self, client: AsyncGenerationClient, version: int) -> None:
+        """Retain one ordered segment history per candidate."""
         self.client, self.policy_version = client, version
         self.segments: list[dict] = []
         self.interruptions = 0
@@ -89,6 +92,28 @@ class HTTPGenerationEngine:
                 or any(isinstance(token, bool) or not isinstance(token, int) or token < 0 for token in part)
                 or any(not math.isfinite(score) or score > 1.e-5 for score in probabilities)):
             raise ValueError("Invalid partial token/probability payload")
+
+    def _record_segment(self, version: int, count: int) -> None:
+        """Index only sampled actions across turns, excluding intervening observations."""
+        previous = self.segments[-1]["policy_version"] if self.segments else self.policy_version
+        if isinstance(version, bool) or not isinstance(version, int) or version < previous:
+            raise ValueError("Invalid or decreasing async behavior policy version")
+        if count:
+            start = self.segments[-1]["end"] if self.segments else 0
+            self.segments.append({"start": start, "end": start + count,
+                                  "policy_version": version, "source_update": version - 1})
+
+    @staticmethod
+    def _action_prefix(result: Mapping[str, Any], settings: Any) -> tuple[list, list, str]:
+        """Keep the first EOS trainable and exclude any tail returned during a pause."""
+        tokens, scores, reason = result["token_ids"], result["log_probs"], result["finish_reason"]
+        if reason not in ("abort", "aborted", "stop", "length"):
+            raise ValueError(f"Unexpected partial completion finish reason: {reason}")
+        if not settings.ignore_eos:
+            for end, token in enumerate(tokens, start=1):
+                if token in settings.eos_token_ids:
+                    return tokens[:end], scores[:end], "stop"
+        return tokens, scores, reason
 
     def generate(self, request: Any) -> Any:
         """Continue exact token prefixes without replacing earlier behavior probabilities."""
@@ -110,29 +135,27 @@ class HTTPGenerationEngine:
             })
             if result.get("paused"):
                 continue
-            part, probabilities = result["token_ids"], result["log_probs"]
-            reason = result["finish_reason"]
-            self._validate_segment(part, probabilities, len(tokens), settings.max_new_tokens)
-            version = result["policy_version"]
-            if part:
-                self.segments.append({"start": len(tokens), "end": len(tokens) + len(part),
-                                      "policy_version": version, "source_update": version - 1})
-                tokens.extend(part)
-                scores.extend(probabilities)
+            self._validate_segment(result["token_ids"], result["log_probs"], len(tokens), settings.max_new_tokens)
+            part, probabilities, reason = self._action_prefix(result, settings)
+            self._record_segment(result["policy_version"], len(part))
+            tokens.extend(part)
+            scores.extend(probabilities)
             if reason not in ("abort", "aborted"):
-                if reason not in ("stop", "length"):
-                    raise ValueError(f"Unexpected partial completion finish reason: {reason}")
                 break
             self.interruptions += 1
         if len(tokens) == settings.max_new_tokens and reason in ("abort", "aborted"):
             reason = "length"
+        if not tokens:
+            raise ValueError("Async generation returned no sampled actions for an active turn")
         return VLLMGenerationEngine.build_generation_result(
             request, [(tokens, scores, reason)], time.monotonic() - started, self.policy_version,
         )
 
     @staticmethod
-    def synchronize_error(error: Exception | None, operation: str) -> None:
+    def synchronize_error(error: Optional[Exception], operation: str) -> None:
         """Propagate candidate errors without joining training collectives."""
+        if isinstance(error, (ValueError, TypeError)):
+            raise error
         if error is not None:
             raise RuntimeError(f"{operation} failed") from error
 

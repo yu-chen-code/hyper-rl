@@ -14,7 +14,7 @@ Paths are relative to ``; `tests/ut/` is relative to the repository root.
 | GRPO/PPO/GSPO | `algorithm.name` | `hyper_rl/algorithm/`, `hyper_rl/workers/actor.py`, `critic.py` | `tests/ut/algorithm/`, `policy/` |
 | Probabilities, targets, and bootstrap | `old_log_prob_source`, algorithm requirements | `hyper_rl/workers/targets.py`, `hyper_rl/data/experience.py` | Target ordering, probability identity, and PPO tests |
 | Shared optimizer and residency | optimizer, accelerator | `hyper_rl/workers/engine/` | Optimizer precision, phase offload, and checkpoint tests |
-| Dynamic batching / DP balance | Three token-budget types, `balance_dp_tokens` | `hyper_rl/workers/input/` | Batch budget, gradient, and row-order tests |
+| Dynamic batching / DP balance | Three token budgets, `balance_dp_tokens`, asynchronous `balance_group_tokens` | `hyper_rl/workers/input/`, `hyper_rl/async_runtime/group_balance.py` | `test_dynamic_objectives.py`, `test_group_balance.py`, `test_colocate_group_balance.py` |
 | Agent and actual trajectories | `agentic`, examples | `hyper_rl/agentic/`, `hyper_rl/data/` | `tests/ut/agentic/`, `data/` |
 | Native-vLLM | `model_implementation: native` | `hyper_rl/rollout/vllm.py`, `vllm_plugin.py` | Rollout runtime, plugin, and sampler tests |
 | full_gather IPC/HCCL | weight_sync, deployment | `hyper_rl/weight_sync/` | Transaction, transport, worker, and MoE mapping tests |

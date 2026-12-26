@@ -51,6 +51,23 @@ def recipe() -> dict:
 class TestColocateConfig(unittest.TestCase):
     """Check capacity derivation, explicit rejection and existing common validation."""
 
+    def test_group_balance_reaches_the_producer_and_rejects_row_redistribution(self) -> None:
+        """Require a boolean, keep disabled resumes compatible and validate scheduler exclusivity."""
+        config = recipe()
+        legacy = configuration_fingerprint(config)
+        self.assertFalse(validate_colocate_async_config(config).balance_group_tokens)
+        config["colocate_async"]["balance_group_tokens"] = 1
+        with self.assertRaisesRegex(ValueError, "balance_group_tokens"):
+            validate_colocate_async_config(config)
+        config["colocate_async"]["balance_group_tokens"] = False
+        self.assertEqual(configuration_fingerprint(config), legacy)
+        config["colocate_async"]["balance_group_tokens"] = True
+        self.assertTrue(validate_colocate_async_config(config).sampling_config(2).balance_group_tokens)
+        self.assertNotEqual(configuration_fingerprint(config), legacy)
+        config["train"].update(balance_dp_tokens=True, max_tokens_per_micro_batch=64)
+        with self.assertRaisesRegex(ValueError, "conflicts with train.balance_dp_tokens"):
+            validate_colocate_async_config(config)
+
     def test_disabled_correction_keeps_legacy_checkpoint_fingerprint(self):
         """Verify disabled correction keeps legacy checkpoint fingerprint."""
         roles, _, _ = trainer_fixture()

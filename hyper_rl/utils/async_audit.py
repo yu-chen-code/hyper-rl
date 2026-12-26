@@ -21,7 +21,7 @@ import threading
 import time
 import urllib.request
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Mapping, Optional
 
 import torch
 
@@ -56,7 +56,8 @@ def state_digest(value: Any) -> str:
 class EventTrace:
     """Write complete JSON lines under a lock; processes never share a file."""
 
-    def __init__(self, directory: str | None, role: str, rank: int = 0) -> None:
+    def __init__(self, directory: Optional[str], role: str, rank: int = 0) -> None:
+        """Set up the optional per-role timeline for one rank."""
         self.directory = None if directory is None else Path(directory)
         self.role, self.rank = role, rank
         self.lock = threading.Lock()
@@ -108,6 +109,7 @@ class ActorLossAudit:
     """Observe the real Actor loss and backward hook without replacing its math."""
 
     def __init__(self, algorithm: Any, trace: EventTrace) -> None:
+        """Track the planned and observed Actor loss calls for each update."""
         self.algorithm, self.trace = algorithm, trace
         self.plan: list[tuple[int, int, int, int]] = []
         self.calls = 0
@@ -192,11 +194,22 @@ def capture_runtime_state(roles: Any) -> dict[str, Any]:
         result = {
             "model": state_digest(roles.actor.actor_model.state_dict()),
             "optimizer": state_digest(roles.actor.optimizer.state_dict()),
-            "scheduler": state_digest(None if roles.actor.lr_scheduler is None else roles.actor.lr_scheduler.state_dict()),
+            "scheduler": state_digest(
+                None if roles.actor.lr_scheduler is None else roles.actor.lr_scheduler.state_dict()
+            ),
             "cpu_rng": state_digest(torch.get_rng_state()),
             "device_rng": state_digest(roles.device_handle.get_rng_state(roles.device)),
         }
     return result
+
+
+def _generation_limits(row: Any, limit: int, tokens: int, reason: Any) -> tuple[bool, bool]:
+    """The response budget resets for each action in an internal episode."""
+    actions = [turn for turn in row.turns if turn.trainable]
+    if len(actions) <= 1:
+        return tokens >= limit, reason == "length"
+    return (any(turn.token_end - turn.token_start >= limit for turn in actions),
+            any(turn.metadata.get("finish_reason") == "length" for turn in actions))
 
 
 def write_rollout_diagnostics(experience: Any, directory: str, step: int, dp_rank: int, response_limit: int) -> None:
@@ -223,6 +236,7 @@ def write_rollout_diagnostics(experience: Any, directory: str, step: int, dp_ran
             info = infos[-1] if infos else {}
             reason = generation_finish_reason(row)
             tokens = int(row.action_mask.sum())
+            at_limit, limited = _generation_limits(row, response_limit, tokens, reason)
             records.append({
                 "step": step, "dp_rank": dp_rank, "group_id": identity, "trajectory_id": row.trajectory_id,
                 "episode_id": row.metadata.get("episode_id", row.trajectory_id),
@@ -235,7 +249,7 @@ def write_rollout_diagnostics(experience: Any, directory: str, step: int, dp_ran
                 "reward_scorer": info.get("reward_scorer"),
                 "reward_diagnostics_available": "expected_answer" in info and info.get("reward_scorer") is not None,
                 "finish_reason": reason, "response_tokens": tokens,
-                "length_limit_hit": tokens >= response_limit, "generation_length_limited": reason == "length",
+                "length_limit_hit": at_limit, "generation_length_limited": limited,
                 "environment_truncated": row.truncated, "group_rewards": rewards,
                 "group_zero_reward_variance": constant, "group_nonzero_advantage": group_signal,
                 "response_nonzero_advantage": nonzero[index],
@@ -278,7 +292,7 @@ def record_async_checkpoint(trace: EventTrace, directory: Path, snapshot: dict) 
     })
 
 
-def install_async_audit(roles: Any, trace: EventTrace, enabled: bool) -> ActorLossAudit | None:
+def install_async_audit(roles: Any, trace: EventTrace, enabled: bool) -> Optional[ActorLossAudit]:
     """Attach the existing opt-in backward observer without changing the Actor math."""
     if not enabled:
         return None

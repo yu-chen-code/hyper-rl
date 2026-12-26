@@ -76,6 +76,15 @@ Both external paths use the same data-plane structure:
 7. The request owner serializes trajectories and synchronizes them to TP siblings with `synchronize_agent_payload()`.
 8. The manager rereads policy identity; any version change during the episode raises an error.
 
+The DeepSeek gateway limits `agentic.deepseek.max_request_bytes` to 8 MiB and `max_response_bytes` to 32 MiB by default.
+`request_timeout` bounds individual request stages. Shutdown stops admission and allows `shutdown_timeout_seconds` (default 5)
+for draining, then interrupts pending I/O and allows up to 0.5 seconds for cleanup. A drain failure is reported to the caller.
+
+In synchronous, disjoint and colocated training, set `logging.trajectory_audit_dir` to a writable directory to record candidate JSONL files.
+The TP/CP owner on each DP rank records turn offsets, behavior versions, rewards and digests of identifiers, tokens and masks, omitting padding.
+The event `rollout_candidate` precedes target preparation and possible group rejection. Count committed updates separately.
+This option defaults to disabled and does not redact other diagnostic logs, which can contain prompts and responses.
+
 `agentic.codex.max_concurrent_episodes_per_rank` / `agentic.deepseek.max_concurrent_episodes_per_rank`
 These default to 8, limiting active programs per request-owner rank. TP1/DP8 allows at most 64 in total without changing the number of training questions or candidates per question.
 Results are placed in submission order, preserving question groups, call identities, and loss semantics. A program failure immediately records the original exception,

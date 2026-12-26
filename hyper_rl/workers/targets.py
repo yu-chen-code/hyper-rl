@@ -13,7 +13,6 @@
 # limitations under the License.
 # ============================================================================
 """Required role inference and immutable RL target preparation."""
-import functools
 import time
 from dataclasses import replace
 from typing import Any, Callable, Optional
@@ -52,7 +51,7 @@ class TargetPreparer:
         if balance:
             stage_started = time.perf_counter()
             rollout = self.run_synchronized(
-                "GRPO targets before DP balance", lambda: self.experience_preparer.prepare_targets(rollout),
+                "policy targets before DP balance", lambda: self.experience_preparer.prepare_targets(rollout),
             )
             timings["adv"] = time.perf_counter() - stage_started
             stage_started = time.perf_counter()
@@ -64,17 +63,20 @@ class TargetPreparer:
             rollout, collect_diagnostics or has_teacher or recompute_anchor, timings,
         )
         reference_log_probs, values, bootstrap = self._compute_role_targets(rollout, timings)
-        if has_teacher or recompute_anchor:
+        stage_started = time.perf_counter()
+
+        def prepare() -> ExperienceBatch:
+            """Keep anchor validation and target attachment in the same rank error boundary."""
             if has_teacher and rollout.rollout_log_probs is None:
                 raise ValueError("OPD requires independently retained rollout_log_probs")
-            rollout = replace(rollout, old_log_probs=actor_log_probs.detach())
-        stage_started = time.perf_counter()
-        prepare = functools.partial(
-            self.experience_preparer.attach_role_outputs if balance else self.experience_preparer.prepare, rollout,
-            reference_log_probs=reference_log_probs, values=values, bootstrap_values=bootstrap,
-        )
-        experience = (self.run_synchronized("GRPO target preparation", prepare)
-                      if self.algorithm.name == "grpo" else prepare())
+            anchored = rollout
+            if has_teacher or recompute_anchor:
+                anchored = replace(rollout, old_log_probs=actor_log_probs.detach())
+            attach = self.experience_preparer.attach_role_outputs if balance else self.experience_preparer.prepare
+            return attach(anchored, reference_log_probs=reference_log_probs, values=values, bootstrap_values=bootstrap)
+
+        experience = (self.run_synchronized("policy target preparation", prepare)
+                      if self.algorithm.name in ("grpo", "gspo", "opd") else prepare())
         timings["adv"] = timings.get("adv", 0.0) + time.perf_counter() - stage_started
         diagnostic_metrics = (
             summarize_training_diagnostics(

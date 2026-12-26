@@ -86,6 +86,7 @@ class RolloutManager:
         environment_settings: Optional[dict[str, Any]] = None,
         interaction_mode: Optional[str] = None,
         collect_router_trace: bool = False,
+        sample_index_offset: int = 0,
     ) -> None:
         """Initialize rollout orchestration and generation settings."""
         settings = _generation_settings(
@@ -113,6 +114,7 @@ class RolloutManager:
             max_episode_tokens=max_episode_tokens,
             environment_settings=environment_settings,
             interaction_mode=interaction_mode,
+            sample_index_offset=sample_index_offset,
         )
 
     def generate(

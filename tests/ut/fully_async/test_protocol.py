@@ -16,23 +16,22 @@
 from dataclasses import replace
 import json
 import math
-import sys
 from pathlib import Path
+import pickle
 import shutil
 import tempfile
-from types import ModuleType, SimpleNamespace
+from types import SimpleNamespace
 from typing import Any
 import unittest
 from unittest.mock import patch
 
 import torch
 
-
 from hyper_rl.algorithm import GRPOAlgorithm, GRPOConfig
 from hyper_rl.algorithm.loss import build_algorithm
 from hyper_rl.async_runtime.producer import ExperienceBuffer
 from hyper_rl.async_runtime.protocol import (
-    AsyncCheckpoint, AsyncTrainingConfig, SampleGroup, SamplingTask, validate_async_config,
+    AsyncCheckpoint, AsyncTrainingConfig, SampleGroup, SamplingTask, configuration_fingerprint, validate_async_config,
 )
 from hyper_rl.config.loader import load_config
 from hyper_rl.config.validate import validate_config
@@ -68,7 +67,6 @@ class TestExperienceBuffer(unittest.TestCase):
 
     def test_wire_rejects_unversioned_python_objects(self) -> None:
         """Historical pickled records are not silently accepted as the new schema."""
-        import pickle
         payload = pickle.dumps(group(SamplingTask(0, 1, 0)))
         with self.assertRaisesRegex(ValueError, "Unsupported sample wire schema"):
             self.buffer.accept(payload)
@@ -162,6 +160,32 @@ def call_group(task: SamplingTask) -> SampleGroup:
 
 class TestMultiturnBatch(unittest.TestCase):
     """Use real wire validation, target construction and buffer ownership."""
+
+    def test_restored_lease_preserves_complete_calls_and_publications(self) -> None:
+        """Check deterministic placement after out-of-order completion and a snapshot roundtrip."""
+        settings = AsyncTrainingConfig(balance_group_tokens=True)
+        buffer = ExperienceBuffer(settings, 2)
+        tasks = [buffer.reserve(1, 0) for _ in range(4)]
+        for key in (3, 1, 2, 0):
+            sample = call_group(tasks[key]) if key % 2 else group(tasks[key])
+            buffer.accept(sample.encode(2, settings.max_group_bytes))
+        restored = ExperienceBuffer(settings, 2)
+        restored.load_state_dict(buffer.state_dict())
+        for owner in (buffer, restored):
+            for count, mini in ((0, 8), (True, 8), (3, 8), (4, None)):
+                with self.subTest(count=count, mini=mini), self.assertRaises(ValueError):
+                    owner.select(count, mini_batch_size=mini)
+                self.assertEqual(owner.selected, ())
+            groups = owner.select(4, mini_batch_size=8)
+            self.assertEqual(owner.selected, (3, 1, 2, 0))
+            self.assertEqual([item.task.identity for item in groups], [3, 2, 1, 0])
+            self.assertEqual([item.source_updates for item in groups], [(0, 0, 1, 2), (0, 0)] * 2)
+            self.assertEqual(owner.balance_metrics["async/dp_tokens_max_before"], 24)
+            self.assertEqual(owner.balance_metrics["async/dp_tokens_max_after"], 18)
+            with self.assertRaisesRegex(RuntimeError, "committed update"):
+                owner.state_dict()
+            owner.commit()
+            self.assertEqual(owner.consumed_groups, 4)
 
     def test_complete_group_counts_episodes_and_preserves_behavior_probabilities(self):
         """Test complete group counts episodes and preserves behavior probabilities."""
@@ -296,6 +320,82 @@ def recipe() -> dict:
 class TestAsyncConfig(unittest.TestCase):
     """Reject unsupported combinations rather than silently overriding user settings."""
 
+    def test_disjoint_correction_requires_a_supported_learner_and_audit_plan(self) -> None:
+        """Protect old fingerprints and reject combinations before launching the producer."""
+        config = recipe()
+        config["async_training"] = {}
+        legacy = configuration_fingerprint(config)
+        self.assertEqual(validate_async_config(config).off_policy.mode, "off")
+        config["async_training"]["off_policy"] = {"mode": "off"}
+        self.assertEqual(configuration_fingerprint(config), legacy)
+        for invalid in (None, {"mode": "invalid"}, {"mode": "metrics_only", "rejection": "group"},
+                        {"mode": "decoupled", "rejection": "group"}, {"max_refill_rounds": True}):
+            config["async_training"]["off_policy"] = invalid
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                validate_async_config(config)
+        config["async_training"]["off_policy"] = {"mode": "decoupled"}
+        self.assertNotEqual(configuration_fingerprint(config), legacy)
+        config["train"]["accelerator"]["tp"] = 2
+        with self.assertRaisesRegex(ValueError, "TP=1"):
+            validate_async_config(config)
+        config["train"]["accelerator"]["tp"] = 1
+        config["async_training"]["audit_dir"] = "audit"
+        self.assertEqual(validate_async_config(config).off_policy.mode, "decoupled")
+        config["train"]["max_tokens_per_micro_batch"] = 64
+        with self.assertRaisesRegex(ValueError, "fixed Actor"):
+            validate_async_config(config)
+
+    def test_cli_enables_scheduling_and_correction_only_for_present_modes(self) -> None:
+        """Allow listed keys in an absent correction subsection without relaxing strict overrides."""
+        with tempfile.TemporaryDirectory() as temporary:
+            config = Path(temporary) / "config.yaml"
+            for mode in ("async_training", "colocate_async"):
+                config.write_text(f"{mode}: {{}}", encoding="utf-8")
+                result = load_config(str(config), [f"--{mode}.balance_group_tokens=true",
+                                                  f"--{mode}.off_policy.mode=decoupled",
+                                                  f"--{mode}.off_policy.max_importance_weight=1.5"])
+                self.assertIs(result[mode]["balance_group_tokens"], True)
+                self.assertEqual(result[mode]["off_policy"], {"mode": "decoupled", "max_importance_weight": 1.5})
+                disabled = load_config(str(config), [f"--{mode}.off_policy.mode=off"])
+                self.assertEqual(disabled[mode]["off_policy"]["mode"], "off")
+                with self.assertRaisesRegex(ValueError, "Unknown"):
+                    load_config(str(config), [f"--{mode}.off_policy.misspelled=1"])
+            with self.assertRaisesRegex(ValueError, "Unknown"):
+                load_config(str(config), ["--async_training.off_policy.mode=metrics_only"])
+
+    def test_group_balance_is_explicit_and_preserves_old_checkpoint_identity(self) -> None:
+        """Disabled scheduling keeps the legacy fingerprint. Row and group placement cannot overlap."""
+        config = recipe()
+        config["async_training"] = {}
+        legacy = configuration_fingerprint(config)
+        self.assertFalse(validate_async_config(config).balance_group_tokens)
+        for invalid in (None, 0, "true"):
+            config["async_training"]["balance_group_tokens"] = invalid
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "balance_group_tokens"):
+                validate_async_config(config)
+        config["async_training"]["balance_group_tokens"] = False
+        self.assertEqual(legacy, configuration_fingerprint(config))
+        config["async_training"]["balance_group_tokens"] = True
+        self.assertTrue(validate_async_config(config).balance_group_tokens)
+        self.assertNotEqual(legacy, configuration_fingerprint(config))
+        config["train"].update(balance_dp_tokens=True, max_tokens_per_micro_batch=64)
+        with self.assertRaisesRegex(ValueError, "conflicts with train.balance_dp_tokens"):
+            validate_async_config(config)
+
+    def test_documented_multi_turn_recipe_overrides(self) -> None:
+        """Enable all optional asynchronous controls on the shipped GSM8K recipe."""
+        path = repo_root(__file__) / "examples/fully_async/configs/qwen3_4b_gsm8k_grpo.yaml"
+        config = load_config(str(path), [
+            "--agentic.interaction_mode=multi_turn", "--agentic.max_turns=3",
+            "--agentic.max_observation_tokens=256", "--agentic.max_episode_tokens=1536",
+            "--async_training.balance_group_tokens=true", "--async_training.off_policy.mode=metrics_only",
+            "--logging.trajectory_audit_dir=./audit",
+        ])
+        settings = validate_async_config(config)
+        self.assertTrue(settings.balance_group_tokens)
+        self.assertEqual(settings.off_policy.mode, "metrics_only")
+        self.assertEqual(config["logging"]["trajectory_audit_dir"], "./audit")
+
     def test_task_recipes_pass_common_validation_without_loading_models(self):
         """Test task recipes pass common validation without loading models."""
         root = repo_root(__file__) / "examples/fully_async/configs"
@@ -362,6 +462,31 @@ def scalar_loss(current: float, old: float, reference: float, advantage: float,
 
 class TestScalarBackward(unittest.TestCase):
     """Check observed backward against independent scalar finite differences."""
+
+    def test_fixed_audit_observes_weighted_loss_and_gradient(self) -> None:
+        """The disjoint observer must record the actual weighted backward and behavior scores."""
+        settings = GenerationSettings(8, 1., 1., 0, True, 0, 2, collect_log_probs=True)
+        batch = build_experience_batch(group(SamplingTask(0, 1, 0)).trajectories, .1, settings, {})
+        anchor = torch.full_like(batch.old_log_probs, -1.)
+        current = anchor.clone().requires_grad_()
+        weights = torch.tensor([[1., .25], [1.5, 2.]])
+        experience = replace(batch, advantages=torch.ones_like(anchor), old_log_probs=anchor,
+                             rollout_is_weights=weights)
+        with tempfile.TemporaryDirectory() as directory:
+            audit = ActorLossAudit(GRPOAlgorithm(GRPOConfig(kl_coef=0.)), EventTrace(directory, "trainer"))
+            audit.begin(4, experience, {"response_mini_batch_size": 2, "micro_batch_size": 2,
+                                        "policy_update_epochs": 1}, 1)
+            result = audit.compute_actor_loss(
+                current_log_probs=current, old_log_probs=anchor, reference_log_probs=None,
+                advantages=experience.advantages, action_mask=experience.loss_action_mask, policy_loss_weights=weights,
+            )
+            result.total_loss_sum.backward()
+            audit.finish()
+            record = torch.load(Path(directory) / "loss_step_4_rank_0_call_0.pt", weights_only=False)
+            torch.testing.assert_close(record["rollout_log_probs"], batch.rollout_log_probs)
+            torch.testing.assert_close(record["policy_loss_weights"], weights)
+            torch.testing.assert_close(record["total_loss_sum"], -weights.sum())
+            torch.testing.assert_close(record["log_prob_gradient"], -weights)
 
     def test_scalar_finite_differences_match_observed_backward(self):
         """Test scalar finite differences match observed backward."""

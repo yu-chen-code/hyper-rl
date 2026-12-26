@@ -20,10 +20,20 @@ from typing import Any
 import yaml
 
 
-_OPTIONAL_OVERRIDE_PATHS = frozenset((
+_CORRECTION_OVERRIDES = frozenset(
+    f"{mode}.off_policy.{field}"
+    for mode in ("async_training", "colocate_async")
+    for field in ("mode", "importance_sampling", "max_importance_weight", "rejection",
+                  "max_abs_log_ratio", "max_refill_rounds")
+)
+
+_OPTIONAL_OVERRIDE_PATHS = _CORRECTION_OVERRIDES | frozenset((
+    "async_training.balance_group_tokens", "colocate_async.balance_group_tokens",
     "rollout.vllm.visible_devices", "train.token_log_probs_mode", "train.token_log_probs_chunk_size",
     "train.accelerator.cpu_offload", "train.accelerator.reference_cpu_offload",
-    "train.accelerator.offload_during_rollout",
+    "train.max_tokens_per_micro_batch", "train.old_log_prob_max_tokens_per_micro_batch",
+    "train.reference_log_prob_max_tokens_per_micro_batch", "train.balance_dp_tokens",
+    "train.accelerator.offload_during_rollout", "logging.trajectory_audit_dir",
 ))
 
 
@@ -40,6 +50,8 @@ def _apply_override(config: dict[str, Any], override: str) -> None:
     keys = dot_path.split(".")
     current: dict[str, Any] = config
     for key in keys[:-1]:
+        if key == "off_policy" and key not in current and dot_path in _CORRECTION_OVERRIDES:
+            current[key] = {}
         child = current.get(key)
         if not isinstance(child, dict):
             raise ValueError(f"Unknown configuration override path: {dot_path}")
@@ -47,7 +59,10 @@ def _apply_override(config: dict[str, Any], override: str) -> None:
     final_key = keys[-1]
     if final_key not in current and dot_path not in _OPTIONAL_OVERRIDE_PATHS:
         raise ValueError(f"Unknown configuration override path: {dot_path}")
-    current[final_key] = _parse_override_value(raw_value)
+    if dot_path in _CORRECTION_OVERRIDES and final_key == "mode" and raw_value == "off":
+        current[final_key] = "off"  # YAML would interpret the unquoted mode as a boolean.
+    else:
+        current[final_key] = _parse_override_value(raw_value)
 
 
 def load_config(config_path: str, overrides: list[str]) -> dict[str, Any]:

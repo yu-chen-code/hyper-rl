@@ -22,13 +22,50 @@ import unittest
 from unittest.mock import Mock, patch
 
 from hyper_rl.async_runtime.producer import ExperienceBuffer, FullyAsyncRollouter
+from hyper_rl.rollout.base import GenerationSettings
 from hyper_rl.trainer.fully_async import FullyAsyncTrainer
 from hyper_rl.async_runtime.protocol import AsyncCheckpoint, AsyncTrainingConfig, SamplingTask
-from tests.ut.fully_async.support import group
+from tests.ut.fully_async.support import group, group_with_length
 
 
 class TestAsyncDecisions(unittest.TestCase):
     """Avoid a stale-generation loop when the trainer outruns its published policy."""
+
+    def test_dispatch_balances_only_the_fifo_lease_and_decodes_whole_groups(self) -> None:
+        """Verify both the root command and the rank-local training batch on CPU."""
+        for enabled in (False, True):
+            with self.subTest(enabled=enabled):
+                trainer = FullyAsyncTrainer.__new__(FullyAsyncTrainer)
+                trainer.config = {"train": {"response_mini_batch_size": 4}}
+                trainer.settings = AsyncTrainingConfig(balance_group_tokens=enabled)
+                trainer.buffer = ExperienceBuffer(trainer.settings, 2)
+                trainer.sampler, trainer.trace, trainer.device = Mock(), Mock(), "cpu"
+                trainer.state = SimpleNamespace(global_step=1)
+                trainer.parallel_dims = SimpleNamespace(dp_size=2, dp_rank=0)
+                trainer.source_update, trainer.version = 1, 2
+                settings = GenerationSettings(8, 1., 1., 0, True, 0, 2, collect_log_probs=True)
+                trainer.rollout_manager = SimpleNamespace(agent_runner=SimpleNamespace(settings=settings))
+                for index, length in enumerate((12, 10, 4, 3, 16)):
+                    source = index % 2
+                    task = trainer.buffer.reserve(source + 1, source)
+                    trainer.buffer.accept(group_with_length(task, length).encode(2, 65536))
+                kind, payloads = trainer._root_command()
+                self.assertEqual(kind, "train")
+                self.assertEqual(trainer.buffer.selected, (0, 1, 2, 3))
+                order = (0, 3, 1, 2) if enabled else (0, 1, 2, 3)
+                self.assertEqual(payloads, tuple(trainer.buffer.ready[key] for key in order))
+                self.assertEqual(bool(trainer.buffer.balance_metrics), enabled)
+                for rank in range(2):
+                    trainer.parallel_dims.dp_rank = rank
+                    batch = trainer._build_batch(payloads)
+                    expected = [key for key in order[2 * rank:2 * rank + 2] for _ in range(2)]
+                    self.assertEqual([row.group_id for row in batch.trajectories], list(map(str, expected)))
+                    versions = [row.policy_version for row in batch.trajectories]
+                    self.assertEqual(versions, [key % 2 + 1 for key in expected])
+                with self.assertRaisesRegex(ValueError, "complete global batch"):
+                    trainer._build_batch(payloads[:-1])
+                trainer.buffer.commit()
+                self.assertEqual(tuple(trainer.buffer.ready), (4,))
 
     def test_selected_checkpoint_reaches_both_restore_owners(self):
         """Test selected checkpoint reaches both restore owners."""
@@ -40,7 +77,6 @@ class TestAsyncDecisions(unittest.TestCase):
         trainer.publication = SimpleNamespace(publish=getattr(trainer, "publish_policy", None))
         trainer.lifecycle = SimpleNamespace(close=getattr(trainer, "close", None))
         trainer.residency = SimpleNamespace(release=getattr(trainer, "release_training_residency", None))
-        trainer.targets = SimpleNamespace(prepare=lambda batch, *_args: (trainer.prepare_experience(batch), {}))
         trainer._dp_group_info = None
         trainer.checkpoints.config = {}
         trainer.checkpoints.validate_resume.side_effect = ValueError("stop before model loading")
@@ -79,11 +115,11 @@ class TestAsyncDecisions(unittest.TestCase):
         trainer = FullyAsyncTrainer.__new__(FullyAsyncTrainer)
         trainer.settings = AsyncTrainingConfig()
         trainer.buffer = ExperienceBuffer(trainer.settings, 2)
-        trainer.__dict__.update(vars(SimpleNamespace(state=SimpleNamespace(global_step=5), parallel_dims=SimpleNamespace(dp_size=1))))
+        trainer.state = SimpleNamespace(global_step=5)
+        trainer.parallel_dims = SimpleNamespace(dp_size=1)
         trainer.publication = SimpleNamespace(publish=getattr(trainer, "publish_policy", None))
         trainer.lifecycle = SimpleNamespace(close=getattr(trainer, "close", None))
         trainer.residency = SimpleNamespace(release=getattr(trainer, "release_training_residency", None))
-        trainer.targets = SimpleNamespace(prepare=lambda batch, *_args: (trainer.prepare_experience(batch), {}))
         trainer._dp_group_info = None
         trainer.sampler = Mock()
         trainer.source_update = 0
@@ -96,7 +132,8 @@ class TestAsyncDecisions(unittest.TestCase):
         script = (
             "import hyper_rl.trainer.sync, sys; "
             "assert not any(name in sys.modules for name in ("
-            "'hyper_rl.async_runtime', 'hyper_rl.trainer.fully_async', 'hyper_rl.trainer.colocate_async', 'hyper_rl.rollout.collection', 'hyper_rl.utils.monitoring.async_metrics'))"
+            "'hyper_rl.async_runtime', 'hyper_rl.trainer.fully_async', 'hyper_rl.trainer.colocate_async', "
+            "'hyper_rl.rollout.collection', 'hyper_rl.utils.monitoring.async_metrics'))"
         )
         result = subprocess.run([sys.executable, "-c", script],
                                 env={**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)},
@@ -111,11 +148,11 @@ class TestPartialPublication(unittest.TestCase):
     def _trainer():
         trainer = FullyAsyncTrainer.__new__(FullyAsyncTrainer)
         trainer.settings = AsyncTrainingConfig()
-        trainer.__dict__.update(vars(SimpleNamespace(state=SimpleNamespace(global_step=2), publish_policy=Mock(), tracker=Mock())))
+        trainer.state = SimpleNamespace(global_step=2)
+        trainer.publish_policy, trainer.tracker = Mock(), Mock()
         trainer.publication = SimpleNamespace(publish=getattr(trainer, "publish_policy", None))
         trainer.lifecycle = SimpleNamespace(close=getattr(trainer, "close", None))
         trainer.residency = SimpleNamespace(release=getattr(trainer, "release_training_residency", None))
-        trainer.targets = SimpleNamespace(prepare=lambda batch, *_args: (trainer.prepare_experience(batch), {}))
         trainer._dp_group_info = None
         trainer.sampler, trainer.trace = Mock(), Mock()
         return trainer
