@@ -22,9 +22,11 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-import hyper_rl.config.validate as config_module
-from tests.support.repo_paths import repo_root
 import torch
+from hyper_parallel.distributed.mesh import DistributedSetup
+from hyper_parallel.trainer.config import normalize_distributed_setup_overrides
+
+import hyper_rl.config.validate as config_module
 from hyper_rl.algorithm import build_algorithm
 from hyper_rl.config.limits import resolve_vllm_automatic_limits
 from hyper_rl.config.loader import load_config
@@ -33,9 +35,7 @@ from hyper_rl.config.schema import build_model_registration, uses_colocated_vllm
 from hyper_rl.config.validate import validate_config
 from hyper_rl.trainer.build import _TrainerBuilder
 from hyper_rl.workers.engine.model import resolve_vllm_model
-
-from hyper_parallel.distributed.mesh import DistributedSetup
-from hyper_parallel.trainer.config import normalize_distributed_setup_overrides
+from tests.support.repo_paths import repo_root
 
 
 @pytest.fixture(name="validated_recipe")
@@ -282,6 +282,21 @@ def _complete_config(tmp_path: Path) -> dict:
             },
         },
     }
+
+
+def test_internal_episode_limit_bounds_automatic_kv_capacity(tmp_path: Path) -> None:
+    """Permit multiple turns within one enforced context, without undercounting an external harness."""
+    config = _complete_config(tmp_path)
+    agent = config["agentic"]
+    agent.update(max_turns=8, interaction_mode="multi_turn", max_observation_tokens=8)
+    with pytest.raises(ValueError, match="context within max_model_len"):
+        resolve_vllm_automatic_limits(config)
+    agent["max_episode_tokens"] = 64
+    resolved = resolve_vllm_automatic_limits(config)
+    assert resolved["rollout"]["vllm"]["max_num_seqs"] == 2
+    agent["runner"] = "codex"
+    with pytest.raises(ValueError, match="context within max_model_len"):
+        resolve_vllm_automatic_limits(config)
 
 
 def test_complete_config_resolves_validates_and_builds_runtime(

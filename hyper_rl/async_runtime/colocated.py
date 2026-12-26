@@ -19,7 +19,7 @@ from typing import Any, Mapping, Optional
 
 from hyper_rl.async_runtime.producer import AsyncRuntime
 from hyper_rl.async_runtime.protocol import ExperienceBuffer
-from hyper_rl.config.schema import AsyncTrainingConfig
+from hyper_rl.config.schema import AsyncSamplingConfig
 from hyper_rl.utils.async_audit import EventTrace
 
 
@@ -30,11 +30,12 @@ class ColocateAsyncRollouter:
     coordinates its data stream and partial-generation admission.
     """
 
-    def __init__(self, config: Mapping[str, Any], settings: AsyncTrainingConfig,
+    def __init__(self, config: Mapping[str, Any], settings: AsyncSamplingConfig,
                  restored: Optional[dict] = None) -> None:
         """Restore bounded credits and start the existing CPU sampling transport."""
         self.settings = settings
         self.candidates = config["rollout"]["num_return_sequences"]
+        self.mini_batch_size = config.get("train", {}).get("response_mini_batch_size")
         self.buffer = ExperienceBuffer(settings, self.candidates)
         self.trace = EventTrace(settings.audit_dir, "colocate_sampler")
         if restored is not None:
@@ -55,10 +56,10 @@ class ColocateAsyncRollouter:
             # fill also pumps transport; those newly accepted rows need the same age gate.
             self.buffer.evict_stale(update)
             if len(self.buffer.ready) >= count:
-                groups = self.buffer.select(count)
+                groups = self.buffer.select(count, mini_batch_size=self.mini_batch_size)
                 self.trace.emit("batch_selected", update=update + 1,
                                 identities=[group.task.identity for group in groups])
-                return tuple(self.buffer.ready[key] for key in self.buffer.selected)
+                return tuple(self.buffer.ready[group.task.identity] for group in groups)
             if time.monotonic() >= deadline:
                 raise TimeoutError("No complete colocated training batch available")
             time.sleep(0.01)
@@ -70,14 +71,8 @@ class ColocateAsyncRollouter:
 
     def reject_batch_groups(self, identities: tuple[str, ...]) -> None:
         """Drop rejected complete groups and return all other leases to the ready pool."""
-        rejected = {int(identity) for identity in identities}
-        if not rejected or not rejected.issubset(self.buffer.selected):
-            raise ValueError("Rejected groups must belong to the selected batch")
-        for identity in rejected:
-            del self.buffer.ready[identity]
-        self.buffer.dropped_groups += len(rejected)
-        self.buffer.selected = ()
-        self.trace.emit("off_policy_groups_rejected", identities=sorted(rejected))
+        self.buffer.reject(identities)
+        self.trace.emit("off_policy_groups_rejected", identities=sorted(map(int, identities)))
 
     def pause(self) -> None:
         """Close admission and settle aborted segments before the trainer sleeps vLLM."""
@@ -99,7 +94,8 @@ class ColocateAsyncRollouter:
 
     def metrics(self) -> dict[str, int]:
         """Return counters without advancing transport or exposing mutable state."""
-        return {"colocate/ready_groups": len(self.buffer.ready),
+        return {**self.buffer.balance_metrics,
+                "colocate/ready_groups": len(self.buffer.ready),
                 "colocate/inflight_groups": len(self.buffer.reserved),
                 "colocate/consumed_groups": self.buffer.consumed_groups,
                 "colocate/dropped_groups": self.buffer.dropped_groups}

@@ -17,7 +17,7 @@
 import asyncio
 from dataclasses import replace
 import hashlib
-from typing import Any, Optional, Sequence
+from typing import Any, Optional, Sequence, Union
 
 from hyper_rl.agentic.core.chat_template import TokenizerChatTemplateEncoder
 from hyper_rl.agentic.core.session import AgentSession
@@ -57,7 +57,7 @@ def _canonical_row_seed(
 class AgentRunner:
     """Drive N sampled environments through one batched generation engine.
 
-    The runner executes exactly ``max_turns`` generation calls on every rank.
+    Collective engines execute exactly ``max_turns`` generation calls on every rank.
     Finished sessions receive discarded dummy generations, preserving FSDP
     collective ordering without introducing a distributed scheduler.
     """
@@ -73,7 +73,8 @@ class AgentRunner:
         settings: GenerationSettings,
         max_episode_tokens: Optional[int] = None,
         environment_settings: Optional[dict[str, Any]] = None,
-        interaction_mode: InteractionMode | str | None = None,
+        interaction_mode: Optional[Union[InteractionMode, str]] = None,
+        sample_index_offset: int = 0,
     ) -> None:
         """Initialize batched agent rollout settings and dependencies."""
         if num_samples <= 0:
@@ -88,6 +89,7 @@ class AgentRunner:
         self.tokenizer = tokenizer
         self.environment_name = environment_name
         self.num_samples = num_samples
+        self.sample_index_offset = sample_index_offset
         self.max_turns = max_turns
         self.max_observation_tokens = max_observation_tokens
         self.max_episode_tokens = max_episode_tokens
@@ -218,7 +220,7 @@ class AgentRunner:
                 _canonical_row_seed(
                     turn_settings.seed,
                     session.prompt.prompt_id,
-                    session.sample_index,
+                    session.sample_index - getattr(self, "sample_index_offset", 0),
                     self.num_samples,
                 )
                 for session in sessions
@@ -473,6 +475,10 @@ class AgentRunner:
             self._synchronize_error(local_error, "generation request preparation")
             if request is None:
                 raise RuntimeError("Generation request preparation failed without a synchronized error")
+            # The independent HTTP producer has no collective peers. Dummy output
+            # would incorrectly add behavior segments after the episode ended.
+            if getattr(self.engine, "independent_sampling", False) is True and not any(active_before_generation):
+                break
             prompt_length = int(request.input_ids.shape[1])
             result = self.engine.generate(request)
             local_error = None
@@ -553,7 +559,8 @@ class AgentRunner:
                 f"engine={engine_version}, requested={policy_version}"
             )
         for prompt in prompt_records:
-            for sample_index in range(self.num_samples):
+            for local_index in range(self.num_samples):
+                sample_index = getattr(self, "sample_index_offset", 0) + local_index
                 observation_encoder = self._build_observation_encoder(prompt) if self._owns_environments else None
                 episode_context = EpisodeContext(
                     prompt=prompt,

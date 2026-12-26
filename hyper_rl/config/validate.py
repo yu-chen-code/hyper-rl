@@ -25,6 +25,7 @@ from hyper_rl.algorithm.loss import RLAlgorithm
 from hyper_rl.distillation.config import parse_distillation_config
 from hyper_rl.data.prompts import validate_chat_template_kwargs, validate_row_adapter_config
 from hyper_rl.workers.engine.model import ModelRegistration, resolve_model, resolve_vllm_model
+from hyper_rl.workers.input.batching import supports_dynamic_objective
 from hyper_rl.reward_model.scoring import load_reward_function
 from hyper_rl.rollout.registry import ROLLOUT_ENGINES
 from hyper_rl.rollout.router_capture import uses_v2_router_capture
@@ -716,6 +717,9 @@ def _validate_checkpoint(checkpoint: Mapping[str, Any]) -> None:
 
 def _validate_logging(config: Mapping[str, Any]) -> None:
     """Validate configured metric backends."""
+    audit_dir = config.get("trajectory_audit_dir")
+    if audit_dir is not None and (not isinstance(audit_dir, str) or not audit_dir.strip() or "\0" in audit_dir):
+        raise ValueError("logging.trajectory_audit_dir must be a non-empty directory path or null")
     backends = config.get("backends", ())
     if not isinstance(backends, list) or not backends:
         raise ValueError("logging.backends must be a non-empty list")
@@ -848,22 +852,29 @@ def _validate_dynamic_batching(config: Mapping[str, Any], model_registration: Mo
                                algorithm: RLAlgorithm) -> None:
     """Validate dynamic token budgets and optional Actor DP balancing."""
     train = required_mapping(config, "train")
-    accelerator = required_mapping(train, "accelerator")
     if not isinstance(train.get("balance_dp_tokens", False), bool):
         raise ValueError("train.balance_dp_tokens must be a boolean")
     if train.get("balance_dp_tokens", False) and train.get("max_tokens_per_micro_batch") is None:
         raise ValueError("train.balance_dp_tokens requires train.max_tokens_per_micro_batch")
     token_budgets = ("max_tokens_per_micro_batch", "old_log_prob_max_tokens_per_micro_batch",
                      "reference_log_prob_max_tokens_per_micro_batch")
-    for field in token_budgets:
-        if train.get(field) is not None:
-            _positive_integer(train, field, "train")
-    if any(train.get(field) is not None for field in token_budgets):
-        if (model_registration.family != "qwen3" or int(accelerator.get("tp", 1)) != 1
-                or algorithm.name != "grpo" or parse_distillation_config(config.get("distillation")).enabled):
-            raise ValueError(
-                "Dynamic Actor batching requires Qwen3 dense TP1 GRPO with consistency off, no distillation"
-            )
+    configured = [field for field in token_budgets if train.get(field) is not None]
+    if not configured:
+        return
+    for field in configured:
+        _positive_integer(train, field, "train")
+    accelerator = required_mapping(train, "accelerator")
+    distillation = parse_distillation_config(config.get("distillation"))
+    topology = (int(accelerator.get("tp", 1)), accelerator.get("cp", 1))
+    if (model_registration.family != "qwen3" or topology != (1, 1) or router_replay_mode(config) != "disabled"
+            or not supports_dynamic_objective(algorithm.name, distillation)):
+        raise ValueError(
+            "Dynamic Actor batching requires Qwen3 dense TP1 CP1 without router replay and "
+            "GRPO or GSPO, optionally combined with or replaced by OPD/MOPD"
+        )
+    incompatible_modes = {"consistency", "async_training", "colocate_async"}
+    if (algorithm.name == "gspo" or distillation.enabled) and incompatible_modes.intersection(config):
+        raise ValueError("Dynamic GSPO and OPD/MOPD require synchronous training with consistency off")
 
 
 def _validate_accelerator_options(
@@ -1104,6 +1115,27 @@ def _validate_codex_mcp_servers(codex: Mapping[str, Any]) -> None:
             raise ValueError("agentic.codex.mcp_servers inherit_env must be a list of non-empty names")
 
 
+def _validate_async_interaction(agent: Mapping[str, Any]) -> None:
+    """Keep the producer's turn contract consistent with the internal environment."""
+    if agent.get("runner", "internal") != "internal":
+        return
+    turns = agent.get("max_turns", 1)
+    default = "single_turn" if turns == 1 else "multi_turn"
+    mode = InteractionMode.parse(agent.get("interaction_mode", default))
+    _require_async(mode is InteractionMode.MULTI_TURN or turns == 1,
+                   "Async single_turn interaction requires agentic.max_turns=1")
+
+
+def _validate_async_correction(settings: AsyncTrainingConfig, train: Mapping[str, Any]) -> None:
+    """Admit correction only when DP ranks cover the learner and audit plans are fixed."""
+    if settings.off_policy.mode == "off":
+        return
+    tp = train.get("accelerator", {}).get("tp", 1)
+    _require_async(_async_integer(tp) and tp == 1, "async_training.off_policy requires training TP=1")
+    _require_async(settings.audit_dir is None or train.get("max_tokens_per_micro_batch") is None,
+                   "Async off_policy with audit_dir requires a fixed Actor micro-batch plan")
+
+
 def validate_async_config(config: Mapping[str, Any]) -> AsyncTrainingConfig:
     """Admit only validated GRPO/topology/task combinations before creating models."""
     validate_unified_config(config)
@@ -1124,8 +1156,7 @@ def validate_async_config(config: Mapping[str, Any]) -> AsyncTrainingConfig:
              == (1., 1., 0), "Async recipe requires temperature=1, top_p=1, top_k=0")
     _require_async(_async_integer(candidates, 2), "GRPO requires at least two candidates")
     _require_async(runner in ("internal", "codex") and _async_integer(turns), "Invalid async runner or max_turns")
-    _require_async(runner != "internal" or turns == 1 and agent.get("interaction_mode", "single_turn") == "single_turn",
-             "Async internal sampling requires single_turn")
+    _validate_async_interaction(agent)
     _require_async(runner != "codex" or isinstance(agent.get("codex"), Mapping), "Async Codex requires codex settings")
     _require_async(runner != "codex" or not config.get("evaluation", {}).get("enabled", False),
              "Async Codex evaluation must run separately from the producer gateway")
@@ -1137,6 +1168,9 @@ def validate_async_config(config: Mapping[str, Any]) -> AsyncTrainingConfig:
     _require_async(_async_integer(dp_size), "dp_shard must be an explicit positive size")
     _require_async(settings.max_buffer_groups >= dp_size * settings.groups_per_dp_rank,
                    "Buffer must hold a global batch")
+    _require_async(not (settings.balance_group_tokens and train.get("balance_dp_tokens")),
+                   "async_training.balance_group_tokens conflicts with train.balance_dp_tokens")
+    _validate_async_correction(settings, train)
     mini, micro = train["response_mini_batch_size"], train["micro_batch_size"]
     _require_async(_async_integer(mini) and _async_integer(micro),
                    "Training mini/micro batch sizes must be positive integers")
@@ -1185,8 +1219,7 @@ def _validate_colocate_generation(config: Mapping[str, Any]) -> None:
     runner, turns = agent.get("runner", "internal"), agent.get("max_turns", 1)
     _require_async(runner in ("internal", "codex") and _async_integer(turns),
                    "Colocate async requires internal or Codex sampling and positive max_turns")
-    _require_async(runner != "internal" or turns == 1 and agent.get("interaction_mode", "single_turn") == "single_turn",
-                   "Colocate async internal sampling requires single_turn")
+    _validate_async_interaction(agent)
     if runner == "codex":
         required_mapping(agent, "codex")
     _require_async(not vllm.get("batch_invariant", False), "Colocate async requires consistency off")
@@ -1210,6 +1243,8 @@ def validate_colocate_async_config(config: Mapping[str, Any]) -> ColocateAsyncCo
     _require_async(router_replay_mode(config) == "disabled" and "reward_model" not in config
                    and not config.get("distillation", {}).get("enabled", False),
                    "Colocate async does not support replay, model rewards or distillation")
+    _require_async(not (settings.balance_group_tokens and train.get("balance_dp_tokens")),
+                   "colocate_async.balance_group_tokens conflicts with train.balance_dp_tokens")
     candidates = rollout.get("num_return_sequences")
     mini, micro = train.get("response_mini_batch_size"), train.get("micro_batch_size")
     _require_async(_async_integer(candidates, 2) and _async_integer(mini) and _async_integer(micro),

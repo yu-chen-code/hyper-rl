@@ -26,8 +26,8 @@ from typing import Any, Mapping, Optional
 import torch
 import torch.distributed as dist
 
-from hyper_rl.algorithm.rollout_correction import correction_metrics, prepare_rollout_correction
-from hyper_rl.async_runtime.protocol import AsyncCheckpoint, decode_group
+from hyper_rl.async_runtime.correction import correct_async_experience
+from hyper_rl.async_runtime.protocol import AsyncCheckpoint, decode_rank_groups
 from hyper_rl.async_runtime.colocated import ColocateAsyncRollouter
 from hyper_rl.config.validate import validate_colocate_async_config
 from hyper_rl.data.experience import build_experience_batch
@@ -38,6 +38,7 @@ from hyper_rl.data.experience import pad_agent_call_batch_for_dp
 from hyper_rl.utils.async_audit import EventTrace
 from hyper_rl.utils.monitoring.colocate_async_metrics import report_colocate_update, summarize_colocate_payloads
 from hyper_rl.utils.process_cleanup import temporary_environment
+from hyper_rl.utils.trajectory_audit import record_trajectory_audit
 from hyper_rl.weight_sync.sync import coordinator_call
 
 logger = logging.getLogger(__name__)
@@ -153,11 +154,8 @@ class ColocateAsyncTrainer:
 
     def _build_local_batch(self, payloads: tuple[bytes, ...]) -> Any:
         """Decode this rank's complete groups and move the batch to its training device."""
-        if len(payloads) != self.batch_size:
-            raise ValueError("Colocated payload must contain one complete global batch")
-        start = self.parallel_dims.dp_rank * self.settings.groups_per_dp_rank
-        chosen = payloads[start:start + self.settings.groups_per_dp_rank]
-        groups = [decode_group(data, self.candidates, self.settings.max_group_bytes) for data in chosen]
+        groups = decode_rank_groups(payloads, self.sampling, self.candidates,
+                                    self.parallel_dims.dp_rank, self.parallel_dims.dp_size)
         rollout = build_experience_batch(
             tuple(row for group in groups for row in group.trajectories),
             sum(group.generation_seconds for group in groups),
@@ -173,6 +171,8 @@ class ColocateAsyncTrainer:
         """Correct and update a leased batch before committing its sampling identities."""
         started = time.monotonic()
         rollout = self.run_synchronized("colocated batch validation", partial(self._build_local_batch, payloads))
+        record_trajectory_audit(self.config, rollout, self.parallel_dims, self.run_synchronized,
+                                mode="colocate_async", step=self.state.global_step + 1)
         rollout = pad_agent_call_batch_for_dp(rollout, self._dp_group_info)
         experience = self.targets.prepare(rollout, False, {})[0]
         experience, diagnostics, rejected = self._correct_experience(experience)
@@ -196,28 +196,7 @@ class ColocateAsyncTrainer:
 
     def _correct_experience(self, experience: Any) -> tuple[Any, dict[str, float], tuple[str, ...]]:
         """Freeze correction weights and agree on rejected groups across training ranks."""
-        config = self.settings.off_policy
-        if config.mode == "off":
-            return experience, {}, ()
-
-        def prepare() -> Any:
-            """Finish local validation before any diagnostic collective."""
-            anchor = self.actor.compute_log_probs(experience)
-            return prepare_rollout_correction(experience, anchor, config, self.version)
-
-        experience, analysis = self.run_synchronized("fixed rollout correction anchor", prepare)
-        world = self.parallel_dims.dp_size
-        group = self.parallel_dims.dp_cp_mesh.get_group() if world > 1 else None
-        diagnostics = correction_metrics(analysis, experience.loss_action_mask, config,
-                                         group=group, world_size=world)
-        rejected = [analysis.rejected_groups] * world
-        if world > 1:
-            dist.all_gather_object(rejected, analysis.rejected_groups, group=group)
-        identities = tuple(sorted({identity for values in rejected for identity in values}))
-        diagnostics["off_policy/rejected_groups"] = len(identities)
-        self.trace.emit("correction_prepared", update=self.state.global_step,
-                        anchor_version=self.version, rejected_groups=len(identities))
-        return experience, diagnostics, identities
+        return correct_async_experience(self, experience)
 
     def _resume_unchanged_policy(self) -> None:
         self.residency.release()

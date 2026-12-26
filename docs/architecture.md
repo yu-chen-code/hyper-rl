@@ -49,6 +49,12 @@ Optimizer mini-batch membership, valid action-token normalization, and optimizer
 Dynamic batching reuses HP `FirstFitPackingSelector`, charging the actual padded rectangle against the budget. An over-budget row forms its own batch without truncation.
 DP ranks align microbatch invocation counts without duplicating valid training samples.
 
+For synchronous dense Qwen3 with TP=CP=1, the token budgets also cover GSPO, standalone OPD/MOPD and distillation combined with GRPO or GSPO.
+Leave consistency and router replay disabled for these extensions. Set positive budgets independently under `train` for the Actor update
+(`max_tokens_per_micro_batch`), anchor (`old_log_prob_max_tokens_per_micro_batch`) and reference (`reference_log_prob_max_tokens_per_micro_batch`).
+`balance_dp_tokens: true` requires the update budget. GSPO retains its sequence denominator. Distillation retains its own token mask and
+the original sampled scores alongside the pre-update Actor anchor, teacher scores and teacher identities.
+
 Training CPU offload and generation-phase offload are configured separately. `TrainingResidency` reshards before/after publication, validates optimizer state, and synchronizes device streams.
 `TrainingStateOffload` preserves parameter and optimizer object identity; transfers require cleared gradients. Buckets and caches are released only after IPC receipt acknowledgment, before waking rollout.
 `sequence_parallel`, `loss_parallel`, `reshard_after_backward`, and `requires_grad_sync` map explicitly to HP configuration; the support matrix still rejects unvalidated combinations.
@@ -82,7 +88,7 @@ Synchronous CPU preparation overlap does not change policy versions or prefetch 
 
 1. Generate actual trajectories using the committed policy, complete RM/Teacher scoring, put rollout to sleep, and restore training residency.
 2. `TargetPreparer` computes the Actor anchor, Reference probabilities, PPO values/bootstrap, and fixed targets according to algorithm requirements.
-   With DP balancing enabled, compute targets on complete GRPO groups first, then reorder, then compute the corresponding anchor/reference. Advantages must not be recomputed on incomplete groups.
+   With DP balancing enabled, prepare targets on complete groups first, then reorder, then compute the corresponding anchor/reference. Advantages must not be recomputed on incomplete groups.
 3. Update Actor and optional Critic; publish Actor weights and verify every worker's version before advancing global_step, recording metrics, evaluating, and saving.
 
 `old_log_prob_source=actor` forces recomputation and freezing of pre-update probabilities; separate rollout probabilities remain available for diagnostics and distillation.
@@ -137,6 +143,29 @@ The disjoint asynchronous loop runs the optimizer and publication collectives on
 Updates complete before consumption credits are committed; policy publication then follows freshness requirements or the publication interval.
 `policy_version = source_update + 1`; global_step cannot directly substitute for the publication version. Buffer capacity includes selected groups; whole-group admission, lag, and retry limits remain unchanged.
 Existing GRPO, model, and topology support boundaries remain; this does not add asynchronous PPO.
+
+Both asynchronous modes accept internal multi-turn environments. For instance, append these overrides to the
+[disjoint GSM8K recipe](../examples/fully_async/configs/qwen3_4b_gsm8k_grpo.yaml) when launching `examples.fully_async.launch`.
+
+```shell
+--agentic.interaction_mode=multi_turn --agentic.max_turns=3 \
+--agentic.max_observation_tokens=256 --agentic.max_episode_tokens=1536 \
+--async_training.balance_group_tokens=true --async_training.off_policy.mode=metrics_only
+```
+
+The episode budget includes prompts, actions and observations. A new action resets its response budget.
+Only sampled action tokens advance behavior segment offsets. The oldest action determines group freshness across publications.
+Choose an environment and prompt that actually request tool calls.
+
+Under `async_training` or `colocate_async`, `balance_group_tokens` defaults to false and conflicts with `train.balance_dp_tokens`.
+It distributes whole groups by non-padding token count within each optimizer mini-batch, keeping FIFO selection and equal group quotas.
+Compare `async/dp_tokens_min_before`, `async/dp_tokens_max_before` and their `_after` counterparts.
+
+Under `async_training.off_policy`, use `mode: "off"` (default), `metrics_only` to measure drift or `decoupled` to freeze the
+current learner anchor and apply token importance weights capped by `max_importance_weight` (default 2).
+Group rejection requires `decoupled`, `rejection: group` and a positive `max_abs_log_ratio`.
+After `max_refill_rounds` (default 3) unsuccessful refills, the update fails. Correction requires training TP=1.
+With correction and `async_training.audit_dir` enabled, use fixed Actor microbatches.
 
 <!-- markdownlint-disable-next-line MD033 -->
 <a id="共卡异步-grpo"></a>

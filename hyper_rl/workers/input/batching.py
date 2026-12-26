@@ -15,11 +15,20 @@
 """Token-budget scheduling over an existing RL optimizer mini-batch."""
 
 from dataclasses import fields, replace
+from typing import Optional
 
 import torch
+from hyper_parallel.data.batching.packing import FirstFitPackingSelector
 
 from hyper_rl.data.contracts import ExperienceBatch
-from hyper_parallel.data.batching.packing import FirstFitPackingSelector
+from hyper_rl.distillation.config import DistillationConfig
+
+
+def supports_dynamic_objective(name: str, distillation: Optional[DistillationConfig]) -> bool:
+    """Check the effective objective after composing task and teacher requirements."""
+    if distillation is not None and distillation.enabled and not distillation.use_task_rewards:
+        return name == "opd"
+    return name in ("grpo", "gspo")
 
 
 def plan_token_batches(lengths: list[int], token_budget: int) -> list[list[int]]:

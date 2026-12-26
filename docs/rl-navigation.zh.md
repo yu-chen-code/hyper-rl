@@ -14,7 +14,7 @@
 | GRPO/PPO/GSPO | `algorithm.name` | `hyper_rl/algorithm/`、`hyper_rl/workers/actor.py`、`critic.py` | `tests/ut/algorithm/`、`policy/` |
 | 概率、目标、bootstrap | `old_log_prob_source`、算法需求 | `hyper_rl/workers/targets.py`、`hyper_rl/data/experience.py` | 目标顺序、概率身份及 PPO 测试 |
 | 共享优化器与驻留 | optimizer、accelerator | `hyper_rl/workers/engine/` | optimizer precision、phase offload、checkpoint 测试 |
-| 动态 batching / DP balance | 三类 token budget、`balance_dp_tokens` | `hyper_rl/workers/input/` | 分批预算、梯度、行顺序测试 |
+| 动态 batching / DP balance | 三类 token 预算、`balance_dp_tokens`、异步 `balance_group_tokens` | `hyper_rl/workers/input/`、`hyper_rl/async_runtime/group_balance.py` | `test_dynamic_objectives.py`、`test_group_balance.py`、`test_colocate_group_balance.py` |
 | Agent 及真实轨迹 | `agentic`、examples | `hyper_rl/agentic/`、`hyper_rl/data/` | `tests/ut/agentic/`、`data/` |
 | native-vLLM | `model_implementation: native` | `hyper_rl/rollout/vllm.py`、`vllm_plugin.py` | rollout runtime、plugin、sampler 测试 |
 | full_gather IPC/HCCL | weight_sync、deployment | `hyper_rl/weight_sync/` | transaction、transport、worker 和 MoE 映射测试 |

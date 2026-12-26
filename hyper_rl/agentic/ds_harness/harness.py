@@ -27,7 +27,7 @@ import uuid
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, is_dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Union
 from urllib.parse import urlparse
 
 from hyper_rl.agentic.core.program_runner import (
@@ -43,7 +43,7 @@ from hyper_rl.agentic.core.types import RewardResult
 from hyper_rl.agentic.ds_harness.gateway import DeepSeekGateway
 from hyper_rl.data.contracts import PromptRecord, Trajectory
 DEFAULT_DEEPSEEK_HARNESS_VERSION = "0.1.1rc1"
-RewardCallable = Callable[[str, PromptRecord], float | RewardResult]
+RewardCallable = Callable[[str, PromptRecord], Union[float, RewardResult]]
 _MAX_GENERATION_PREFIX_REWRITE = 16
 
 
@@ -154,7 +154,11 @@ class DeepSeekRuntime(HarnessRuntime):
 
     def __init__(self, engine: Any, config: Mapping[str, Any]) -> None:
         """Bind the independent runtime to the existing shared rollout engine."""
-        super().__init__(engine, config, DeepSeekGateway, "DeepSeek", 8300, "/v1")
+        options = {
+            name: config[name] for name in ("max_request_bytes", "max_response_bytes") if name in config
+        }
+        options["shutdown_timeout_seconds"] = float(config.get("shutdown_timeout_seconds", 5.0))
+        super().__init__(engine, config, DeepSeekGateway, "DeepSeek", 8300, "/v1", gateway_options=options)
 
 
 class DeepSeekAgentProgram:

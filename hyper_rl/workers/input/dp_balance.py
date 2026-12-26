@@ -94,15 +94,21 @@ def _cpu_metadata(value: Any) -> Any:
     return value
 
 
-def _exchange_metadata(
-    experience: ExperienceBatch, send_rows: list[list[int]], group: Any,
-) -> list[dict[str, Any]]:
-    """Send trusted rank-local identities only to their destination, alongside tensor rows."""
+def _serialize_metadata(experience: ExperienceBatch, send_rows: list[list[int]]) -> list[bytes]:
+    """Prepare all payloads before any rank enters the metadata collectives."""
     payloads = []
     for indices in send_rows:
         payload = {name: tuple(_cpu_metadata(getattr(experience, name)[index]) for index in indices)
                    for name in _ROW_FIELDS if getattr(experience, name) is not None}
         payloads.append(pickle.dumps(payload, protocol=pickle.HIGHEST_PROTOCOL))
+    return payloads
+
+
+def _exchange_metadata(
+    experience: ExperienceBatch, send_rows: list[list[int]], group: Any,
+) -> list[dict[str, Any]]:
+    """Send trusted rank-local identities only to their destination, alongside tensor rows."""
+    payloads = synchronized_call("Actor metadata serialization", lambda: _serialize_metadata(experience, send_rows))
     device = experience.sequences.device
     send_sizes = torch.tensor([len(payload) for payload in payloads], device=device, dtype=torch.int64)
     receive_sizes = torch.empty_like(send_sizes)
@@ -130,6 +136,17 @@ def _restore_metadata(experience: ExperienceBatch, metadata: list[dict], order: 
     return updates
 
 
+def _exchange_plan(orders: list[list[int]], local_rank: int) -> tuple[list[list[int]], list[int], list[int]]:
+    """Derive local send rows and restore stripe order from source-major all-to-all output."""
+    target = orders[local_rank]
+    rows = len(target)
+    send_rows = [[index % rows for index in order if index // rows == local_rank] for order in orders]
+    received_by_source = [[index for index in target if index // rows == source] for source in range(len(orders))]
+    received_order = [index for part in received_by_source for index in part]
+    positions = {index: position for position, index in enumerate(received_order)}
+    return send_rows, [positions[index] for index in target], list(map(len, received_by_source))
+
+
 def balance_experience(
     experience: ExperienceBatch, lengths: list[int], mini_batch_size: int, group: Any,
 ) -> ExperienceBatch:
@@ -153,17 +170,12 @@ def balance_experience(
     local_rank = dist.get_rank(group)
     descriptions = [None] * ranks
     dist.all_gather_object(descriptions, (lengths, experience.sequences.shape[1], schema,
-                                         experience.worker_policy_version), group=group)
+                                         experience.worker_policy_version, experience.mixed_policy_versions,
+                                         mini_batch_size), group=group)
     if any(item[2:] != descriptions[0][2:] for item in descriptions):
-        raise ValueError("Actor balancing requires matching tensor schemas and policy versions across DP")
+        raise ValueError("Actor balancing requires matching tensor schemas, policy versions and mini-batch sizes")
     orders = balanced_row_indices([item[0] for item in descriptions], mini_batch_size)
-    rows = len(lengths)
-    target = orders[local_rank]
-    send_rows = [[index % rows for index in order if index // rows == local_rank] for order in orders]
-    received_order = [index for source in range(ranks) for index in target if index // rows == source]
-    positions = {index: position for position, index in enumerate(received_order)}
-    restore = [positions[index] for index in target]
-    receive_counts = [sum(index // rows == source for index in target) for source in range(ranks)]
+    send_rows, restore, receive_counts = _exchange_plan(orders, local_rank)
     send_counts = list(map(len, send_rows))
     device = experience.sequences.device
     selection = torch.tensor([index for group_rows in send_rows for index in group_rows],
@@ -182,6 +194,11 @@ def balance_experience(
         dist.all_to_all_single(incoming, outgoing, output_split_sizes=receive_counts,
                                input_split_sizes=send_counts, group=group)
         updates[field.name] = incoming.index_select(0, permutation).to(value.device)
-    metadata = _exchange_metadata(experience, send_rows, group)
-    updates.update(_restore_metadata(experience, metadata, restore))
-    return replace(experience, **updates)
+
+    def restore_batch() -> ExperienceBatch:
+        """Propagate decoding or row alignment failures before the next model collective."""
+        metadata = _exchange_metadata(experience, send_rows, group)
+        updates.update(_restore_metadata(experience, metadata, restore))
+        return replace(experience, **updates)
+
+    return synchronized_call("Actor balanced batch restoration", restore_batch)

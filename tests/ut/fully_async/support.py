@@ -13,6 +13,8 @@
 # limitations under the License.
 # ============================================================================
 """Canonical real trajectory fixture shared by asynchronous contracts."""
+from dataclasses import replace
+
 import torch
 
 from hyper_rl.async_runtime.protocol import SampleGroup, SamplingTask
@@ -31,3 +33,18 @@ def group(task: SamplingTask, candidates: int = 2) -> SampleGroup:
         terminal_reason="completed",
     ) for index in range(candidates))
     return SampleGroup(task, rows, 0.1)
+
+
+def group_with_length(task: SamplingTask, length: int) -> SampleGroup:
+    """Vary the true context length while preserving both candidates' sampled actions."""
+    sample = group(task)
+    prefix = length - 3
+    return replace(sample, trajectories=tuple(
+        replace(row, turns=(Turn("user", "question", 0, length - 2, False),
+                            Turn("assistant", "answer", length - 2, length, True)),
+                token_ids=torch.cat((row.token_ids.new_ones(prefix), row.token_ids)),
+                attention_mask=row.attention_mask.new_ones(length),
+                action_mask=torch.cat((row.action_mask.new_zeros(prefix), row.action_mask)),
+                rollout_log_probs=torch.cat((row.rollout_log_probs.new_zeros(prefix), row.rollout_log_probs)))
+        for row in sample.trajectories
+    ))

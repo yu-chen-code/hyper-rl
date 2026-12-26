@@ -13,6 +13,7 @@
 # limitations under the License.
 # ============================================================================
 """Synchronous generation, learning and policy publication."""
+import logging
 import time
 from typing import Any, Mapping, Optional
 import torch
@@ -23,10 +24,10 @@ from hyper_rl.data.experience import pad_agent_call_batch_for_dp
 from hyper_rl.data.contracts import ExperienceBatch
 from hyper_rl.data.prompts import build_prompt_records
 from hyper_rl.utils.failure_reporting import report_failure
+from hyper_rl.utils.trajectory_audit import record_trajectory_audit
 from hyper_rl.weight_sync.sync import PolicySnapshot
 from hyper_rl.utils.monitoring.metrics import build_training_metrics, enforce_learning_gate, summarize_rollout
 from hyper_rl.trainer.distributed import run_synchronized, add_step_timing_metrics
-import logging
 
 logger = logging.getLogger(__name__)
 
@@ -190,6 +191,13 @@ class SyncTrainer:
         timings["gen"] = time.perf_counter() - stage_started
         return prompt_records, rollout
 
+    def _check_training_rollout(self, rollout: ExperienceBatch, step: int) -> None:
+        """Check scored, complete local groups before any DP padding or target preparation."""
+        if rollout.old_log_probs is None and self.targets.old_log_prob_source != "actor":
+            raise RuntimeError("Training rollout did not produce old_log_probs")
+        record_trajectory_audit(getattr(self, "resolved_config", {}), rollout, getattr(self, "parallel_dims", None),
+                                self._run_rank_synchronized, mode="sync", step=step)
+
     def _train_step(self, batch: Mapping[str, Any]) -> None:
         """Run one explicit RL2-style role pipeline."""
         step_started = time.perf_counter()
@@ -215,8 +223,7 @@ class SyncTrainer:
         self.residency.move(offload=False)
         if self.residency.offload_manager is not None:
             timings["restore_training_state"] = time.perf_counter() - stage_started
-        if rollout.old_log_probs is None and self.targets.old_log_prob_source != "actor":
-            raise RuntimeError("Training rollout did not produce old_log_probs")
+        self._check_training_rollout(rollout, next_step)
         rollout = pad_agent_call_batch_for_dp(rollout, self._dp_group_info)
         if self.teacher_scorer is not None:
             stage_started = time.perf_counter()

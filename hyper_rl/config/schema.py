@@ -185,7 +185,7 @@ def _async_integer(value: Any, minimum: int = 1) -> bool:
 
 
 @dataclass(frozen=True)
-class AsyncTrainingConfig:
+class AsyncSamplingConfig:
     """Explicit fixed-topology capacities; timeouts are seconds."""
     groups_per_dp_rank: int = 2
     max_inflight_groups: int = 4
@@ -197,16 +197,19 @@ class AsyncTrainingConfig:
     operation_timeout: float = 900.0
     max_candidate_retries: int = 1
     audit_dir: Optional[str] = None
+    balance_group_tokens: bool = False
 
     @classmethod
-    def from_mapping(cls, config: Mapping[str, Any]) -> "AsyncTrainingConfig":
-        """Reject unknown settings, booleans, invalid paths and unreserved capacity."""
+    def from_mapping(cls, config: Mapping[str, Any]) -> "AsyncSamplingConfig":
+        """Reject unknown settings, invalid paths and unreserved capacity."""
         _require_async(isinstance(config, Mapping), "async_training must be a mapping")
         _require_async(not set(config) - {item.name for item in fields(cls)}, "Unknown async_training fields")
         result = cls(**config)
         for name, value in vars(result).items():
             if name == "audit_dir":
                 valid = value is None or isinstance(value, str) and bool(value.strip())
+            elif name == "balance_group_tokens":
+                valid = isinstance(value, bool)
             elif name == "operation_timeout":
                 valid = (not isinstance(value, bool) and isinstance(value, (int, float))
                          and math.isfinite(value) and value > 0)
@@ -254,6 +257,24 @@ class RolloutCorrectionConfig:
 
 
 @dataclass(frozen=True)
+class AsyncTrainingConfig(AsyncSamplingConfig):
+    """Disjoint training adds learner-only correction to the shared sampling controls."""
+    off_policy: RolloutCorrectionConfig = dataclass_field(default_factory=RolloutCorrectionConfig)
+
+    @classmethod
+    def from_mapping(cls, config: Mapping[str, Any]) -> "AsyncTrainingConfig":
+        """Validate correction separately from producer capacity and scheduling."""
+        _require_async(isinstance(config, Mapping), "async_training must be a mapping")
+        values = dict(config)
+        correction = RolloutCorrectionConfig.from_mapping(values.pop("off_policy", {}))
+        return cls(**vars(AsyncSamplingConfig.from_mapping(values)), off_policy=correction)
+
+    def sampling_config(self) -> AsyncSamplingConfig:
+        """Keep learner-only settings out of the CPU producer."""
+        return AsyncSamplingConfig(**{field.name: getattr(self, field.name) for field in fields(AsyncSamplingConfig)})
+
+
+@dataclass(frozen=True)
 class ColocateAsyncConfig:
     """Bounded complete-group prefetch for alternating training and generation."""
     groups_per_dp_rank: int = 2
@@ -265,14 +286,15 @@ class ColocateAsyncConfig:
     max_candidate_retries: int = 1
     audit_dir: Optional[str] = None
     off_policy: RolloutCorrectionConfig = dataclass_field(default_factory=RolloutCorrectionConfig)
+    balance_group_tokens: bool = False
 
-    def sampling_config(self, dp_size: int) -> AsyncTrainingConfig:
+    def sampling_config(self, dp_size: int) -> AsyncSamplingConfig:
         """Adapt to the existing producer without exposing a second capacity policy."""
         _require_async(_async_integer(dp_size), "Colocated sampling requires a positive DP size")
         capacity = (self.warmup_batches + 1) * dp_size * self.groups_per_dp_rank
         values = {key: value for key, value in vars(self).items() if key not in ("warmup_batches", "off_policy")}
         values.update(max_inflight_groups=capacity, max_buffer_groups=capacity, publish_every_updates=1)
-        return AsyncTrainingConfig.from_mapping(values)
+        return AsyncSamplingConfig.from_mapping(values)
 
     @classmethod
     def from_mapping(cls, config: Mapping[str, Any]) -> "ColocateAsyncConfig":

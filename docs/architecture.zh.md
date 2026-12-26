@@ -46,6 +46,12 @@ Actor/Critic 共用 `workers/engine/optimizer.py`：同步流、准备主参数�
 动态分批复用 HP `FirstFitPackingSelector`，预算按实际 padded rectangle 计费，超预算单行单独成批，不截断。
 DP rank 的 microbatch 调用次数对齐，不能通过复制有效训练样本对齐。
 
+同步 Qwen3 dense 在 TP=CP=1 时也支持 GSPO、独立 OPD/MOPD 及蒸馏与 GRPO 或 GSPO 的联合目标。使用这些扩展时关闭 consistency 和 router replay。
+在 `train` 下可分别设置 Actor 更新、anchor 和 reference 的正整数预算，对应 `max_tokens_per_micro_batch`、
+`old_log_prob_max_tokens_per_micro_batch`、`reference_log_prob_max_tokens_per_micro_batch`。
+`balance_dp_tokens: true` 要求设置更新预算。GSPO 仍按序列归一化，蒸馏保留自己的 token 掩码。
+重排时原始采样分数、更新前 Actor 的 anchor、教师分数和教师标识与样本逐行对应。
+
 训练 CPU offload 与生成阶段 offload 分别配置。`TrainingResidency` 在发布前后重分片、校验优化器状态并同步设备流。
 `TrainingStateOffload` 保持参数和 optimizer 对象身份；搬运要求梯度已清理。IPC 接收确认后才释放 bucket 和缓存，再唤醒 rollout。
 `sequence_parallel`、`loss_parallel`、`reshard_after_backward`、`requires_grad_sync` 已显式映射到 HP 配置；支持矩阵仍拒绝未验证的值组合。
@@ -73,7 +79,7 @@ internal runner 驱动环境与工具，Codex/DeepSeek harness 保留多轮程�
 
 1. 按已提交策略生成真实轨迹，完成 RM/Teacher 评分，休眠 rollout 并恢复训练驻留。
 2. `TargetPreparer` 按算法需求计算 Actor anchor、Reference 概率、PPO values/bootstrap 和固定目标。
-   启用 DP balancing 时，先在完整 GRPO 组上计算目标，再重排，最后计算对应 anchor/reference；不能在残组上重算优势。
+   启用 DP balancing 时，先在完整组上计算目标，再重排，最后计算对应 anchor/reference。不能在残组上重算优势。
 3. 更新 Actor 与可选 Critic；发布 Actor 权重并确认所有 worker 的版本，然后推进 global_step、记录指标、评估和保存。
 
 `old_log_prob_source=actor` 强制重算并冻结更新前概率；独立 rollout 概率仍保留用于诊断和蒸馏。
@@ -125,6 +131,25 @@ IsoExec 不属于本次实现。当前代码与配置可运行不代表新组合
 先完成 update，才提交消费额度；随后按 freshness 或发布间隔更新策略。
 `policy_version = source_update + 1`，不能用 global_step 直接替代发布版本。缓冲容量计入 selected 组，完整组 admission、lag 和重试上限不变。
 仅保留现有 GRPO、模型及拓扑支持范围，不扩展为异步 PPO。
+
+两种异步模式都支持内部多轮环境。例如用 `examples.fully_async.launch` 启动[分离部署的 GSM8K 配方](../examples/fully_async/configs/qwen3_4b_gsm8k_grpo.yaml)时，可追加以下参数。
+
+```shell
+--agentic.interaction_mode=multi_turn --agentic.max_turns=3 \
+--agentic.max_observation_tokens=256 --agentic.max_episode_tokens=1536 \
+--async_training.balance_group_tokens=true --async_training.off_policy.mode=metrics_only
+```
+
+总预算包含提示、动作和观察，每次动作单独计算回复预算。行为段的偏移只累计实际采样的动作 token。
+跨策略发布时，以最早的动作判断整组是否过期。要触发工具调用，需配合支持工具的环境和提示。
+
+在 `async_training` 或 `colocate_async` 下，`balance_group_tokens` 默认关闭，与 `train.balance_dp_tokens` 互斥。
+开启后在每个优化器小批次内按非填充 token 数分配完整组，保持 FIFO 选组和每个 DP rank 的组数。
+用 `async/dp_tokens_min_before`、`async/dp_tokens_max_before` 和对应的 `_after` 指标比较负载。
+
+分离部署可在 `async_training.off_policy` 中选用默认的 `mode: "off"`、只测量偏差的 `metrics_only`，或冻结当前训练端 anchor 的 `decoupled`。
+后者对 token 重要性权重设上限 `max_importance_weight`，默认 2。整组拒绝还需设置 `rejection: group` 和正数 `max_abs_log_ratio`。
+补采达到 `max_refill_rounds`（默认 3 次）仍不满足要求时，本次更新失败。校正要求训练 TP=1，同时开启 `async_training.audit_dir` 时要求固定 Actor 微批。
 
 ## 共卡异步 GRPO
 

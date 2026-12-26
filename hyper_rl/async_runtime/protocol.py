@@ -22,16 +22,20 @@ import pickle
 from collections import deque
 from copy import deepcopy
 from dataclasses import dataclass, fields, is_dataclass
+from itertools import islice
 from pathlib import Path
 from typing import Any, Mapping, Optional
 
-from hyper_rl.config.schema import AsyncTrainingConfig, _require_async as _require, _async_integer as _integer
+from hyper_rl.async_runtime.group_balance import balanced_group_indices
+from hyper_rl.config.schema import AsyncSamplingConfig, AsyncTrainingConfig, _require_async as _require
+from hyper_rl.config.schema import _async_integer as _integer
 from hyper_rl.config.validate import validate_async_config
 from hyper_rl.data.episodes import episode_rows
 from hyper_rl.data.contracts import Message, PromptRecord, RouterTrace, Trajectory, Turn
 
 __all__ = ["AsyncTrainingConfig", "validate_async_config", "SamplingTask", "SampleGroup", "ExperienceBuffer",
-           "AsyncCheckpoint", "behavior_segments", "validate_behavior", "decode_group", "configuration_fingerprint"]
+           "AsyncCheckpoint", "behavior_segments", "validate_behavior", "decode_group", "decode_rank_groups",
+           "configuration_fingerprint"]
 
 logger = logging.getLogger(__name__)
 
@@ -170,13 +174,32 @@ def decode_group(payload: bytes, candidates: int, max_bytes: int) -> SampleGroup
     return group
 
 
+def decode_rank_groups(payloads: tuple[bytes, ...], settings: AsyncSamplingConfig, candidates: int,
+                       dp_rank: int, dp_size: int) -> tuple[SampleGroup, ...]:
+    """Validate the global dispatch size and decode only this DP rank's complete quota."""
+    quota = settings.groups_per_dp_rank
+    _require(_integer(dp_size) and _integer(dp_rank, 0) and dp_rank < dp_size, "Invalid asynchronous DP rank")
+    _require(_integer(quota) and len(payloads) == dp_size * quota,
+             "Async payload must contain one complete global batch")
+    start = dp_rank * quota
+    groups = tuple(decode_group(data, candidates, settings.max_group_bytes) for data in payloads[start:start + quota])
+    _require(len({group.task.identity for group in groups}) == quota, "Duplicate group in asynchronous rank batch")
+    return groups
+
+
 def configuration_fingerprint(config: Mapping[str, Any]) -> str:
     """Keep learning/data identity while allowing relocation and longer resumed runs."""
     value = deepcopy(dict(config))
     asynchronous = value.get("async_training", {})
     asynchronous.pop("audit_dir", None)
+    if asynchronous.get("off_policy", {}).get("mode", "off") == "off":
+        asynchronous.pop("off_policy", None)
     if asynchronous.get("max_candidate_retries", 1) == 1:
         asynchronous.pop("max_candidate_retries", None)
+    for mode in ("async_training", "colocate_async"):
+        settings = value.get(mode, {})
+        if settings.get("balance_group_tokens") is False:
+            settings.pop("balance_group_tokens")
     for key in ("logging", "evaluation"):
         value.pop(key, None)
     for key in ("train_path", "test_path"):
@@ -262,7 +285,7 @@ class AsyncCheckpoint:
 class ExperienceBuffer:
     """Own all admitted identities until consumption or explicit stale eviction."""
 
-    def __init__(self, settings: AsyncTrainingConfig, candidates: int) -> None:
+    def __init__(self, settings: AsyncSamplingConfig, candidates: int) -> None:
         """Initialize capacity accounting for complete candidate groups."""
         self.settings = settings
         self.candidates = candidates
@@ -270,6 +293,7 @@ class ExperienceBuffer:
         self.reserved: dict[int, SamplingTask] = {}
         self.ready: dict[int, bytes] = {}
         self.selected: tuple[int, ...] = ()
+        self.balance_metrics: dict[str, int] = {}
         self.completed_intervals: deque = deque(maxlen=1024)
 
     def reserve(self, version: int, source_update: int) -> Optional[SamplingTask]:
@@ -315,13 +339,36 @@ class ExperienceBuffer:
         self.dropped_groups += len(stale)
         return len(stale)
 
-    def select(self, count: int) -> tuple[SampleGroup, ...]:
-        """Lease a complete global batch without releasing its capacity."""
+    def select(self, count: int, *, mini_batch_size: Optional[int] = None) -> tuple[SampleGroup, ...]:
+        """Lease a FIFO prefix and return it in DP rank order without releasing credits."""
+        _require(_integer(count), "A lease requires a positive group count")
         if self.selected or len(self.ready) < count:
             raise RuntimeError("No complete batch or an update is already selected")
-        self.selected = tuple(list(self.ready)[:count])
-        return tuple(decode_group(self.ready[key], self.candidates, self.settings.max_group_bytes)
-                     for key in self.selected)
+        identities = tuple(islice(self.ready, count))
+        groups = tuple(decode_group(self.ready[key], self.candidates, self.settings.max_group_bytes)
+                       for key in identities)
+        _require(tuple(group.task.identity for group in groups) == identities, "Inconsistent ready group identities")
+        if self.settings.balance_group_tokens:
+            _require(_integer(mini_batch_size), "Group balancing requires a positive response_mini_batch_size")
+            tokens = [sum(int(row.attention_mask.bool().sum()) for row in group.trajectories) for group in groups]
+            rows = [len(group.trajectories) for group in groups]
+            order, self.balance_metrics = balanced_group_indices(
+                tokens, rows, self.settings.groups_per_dp_rank, mini_batch_size,
+            )
+            groups = tuple(groups[index] for index in order)
+        self.selected = identities
+        return groups
+
+    def reject(self, identities: tuple[str, ...]) -> None:
+        """Drop rejected complete groups and release the rest in their existing FIFO order."""
+        selected = {str(identity): identity for identity in self.selected}
+        rejected = set(identities)
+        _require(bool(rejected) and rejected.issubset(selected), "Rejected groups must belong to the selected batch")
+        for identity in rejected:
+            del self.ready[selected[identity]]
+        self.dropped_groups += len(rejected)
+        self.selected = ()
+        self.balance_metrics.clear()
 
     def commit(self) -> None:
         """Release selected identities only after all training ranks succeed."""

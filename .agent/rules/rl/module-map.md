@@ -10,6 +10,7 @@ Paths below are relative to `` unless prefixed with `hyper_parallel/` or `tests/
 | Configuration and CLI | `hyper_rl/config/validate.py`, `hyper_rl/config/loader.py`, `scripts/train_rl.py` | [Runtime architecture](../../../docs/architecture.md) |
 | Synchronous roles and orchestration | `hyper_rl/trainer/build.py`, `hyper_rl/trainer/sync.py`, `hyper_rl/workers/engine/model.py` | [Training step](../../../docs/architecture.md#一个训练步) |
 | Asynchronous orchestration | `hyper_rl/async_runtime/`, `examples/fully_async/launch.py` | [Rayless GRPO](../../../docs/architecture.md#rayless-asynchronous-grpo) |
+| Candidate evidence | `hyper_rl/utils/trajectory_audit.py`, `hyper_rl/utils/async_audit.py` | [Agentic RL](../../../docs/agentic_rl.md), candidate records and consumed-batch diagnostics |
 | Colocated async orchestration | `hyper_rl/trainer/colocate_async.py`, `colocate_async_rollouter.py`, `hyper_rl/utils/monitoring/colocate_async_metrics.py` | [Colocated contract](../../../docs/architecture.md#共卡异步-grpo); independent entry, reused producer/protocol/partial service; eight-card GSM8K/Search execution verified; quality/long-run acceptance pending |
 | Rollout correction | `hyper_rl/algorithm/rollout_correction.py`, optional Actor/loss/experience fields | [Colocated off-policy contract](../../../docs/architecture.md#共卡-off-policy-校正); disabled by default |
 | Data and episode identity | `hyper_rl/data/`, `hyper_rl/agentic/core/types.py` | [Data contracts](../../../docs/architecture.md#边界合同) |
